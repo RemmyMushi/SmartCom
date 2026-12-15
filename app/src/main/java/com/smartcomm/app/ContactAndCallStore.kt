@@ -1,6 +1,7 @@
 package com.smartcomm.app
 
 import android.Manifest
+import android.content.ContentProviderOperation
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -25,7 +26,37 @@ data class ContactThread(
     val totalCount: Int
 )
 
+data class ContactEntry(
+    val name: String,
+    val number: String,
+    val accountName: String?
+)
+
 object ContactAndCallStore {
+    private const val PREFS_ACCOUNT = "smartcomm_account_prefs"
+
+    fun saveLinkedGmail(context: Context, email: String) {
+        context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
+            .edit()
+            .putString("linked_gmail", SecurityVault.encrypt(email.trim()))
+            .putBoolean("gmail_prompted_v220", true)
+            .apply()
+    }
+
+    fun getLinkedGmail(context: Context): String {
+        val raw = context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
+            .getString("linked_gmail", "") ?: ""
+        return SecurityVault.decrypt(raw).trim()
+    }
+
+    fun hasPromptedGmailSetup(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
+            .getBoolean("gmail_prompted_v220", false)
+
+    fun markGmailPrompted(context: Context) {
+        context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
+            .edit().putBoolean("gmail_prompted_v220", true).apply()
+    }
 
     fun normalizeNumber(raw: String): String {
         val digits = raw.filter { it.isDigit() }
@@ -63,6 +94,147 @@ object ContactAndCallStore {
             } ?: rawNumber
         } catch (_: Exception) {
             rawNumber
+        }
+    }
+
+    fun isSavedInContacts(context: Context, rawNumber: String): Boolean {
+        if (rawNumber.isBlank()) return false
+        val resolved = resolveContactName(context, rawNumber)
+        return resolved != rawNumber && resolved != "Unknown"
+    }
+
+    fun getSyncedContacts(
+        context: Context,
+        query: String = "",
+        preferLinkedGmailOnly: Boolean = false
+    ): List<ContactEntry> {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return emptyList()
+        }
+
+        val linkedGmail = getLinkedGmail(context)
+        val results = LinkedHashMap<String, ContactEntry>()
+
+        fun runQuery(accountFilter: String?) {
+            try {
+                val projection = arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ContactsContract.RawContacts.ACCOUNT_NAME
+                )
+                val selection = if (!accountFilter.isNullOrBlank()) {
+                    "${ContactsContract.RawContacts.ACCOUNT_NAME} = ?"
+                } else {
+                    null
+                }
+                val selectionArgs = if (!accountFilter.isNullOrBlank()) {
+                    arrayOf(accountFilter)
+                } else {
+                    null
+                }
+                context.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                )?.use { cursor ->
+                    val q = query.trim()
+                    val qDigits = q.filter { it.isDigit() }
+                    while (cursor.moveToNext() && results.size < 200) {
+                        val name = cursor.getString(0)?.trim().orEmpty()
+                        val number = cursor.getString(1)?.trim().orEmpty()
+                        val account = cursor.getString(2)?.trim()
+                        if (number.isBlank()) continue
+
+                        val matches = q.isBlank() ||
+                            name.contains(q, ignoreCase = true) ||
+                            number.contains(q, ignoreCase = true) ||
+                            (qDigits.isNotBlank() && number.filter { it.isDigit() }.contains(qDigits))
+
+                        if (matches) {
+                            val dedupeKey = "${normalizeNumber(number)}_${name.lowercase()}"
+                            if (!results.containsKey(dedupeKey)) {
+                                results[dedupeKey] = ContactEntry(
+                                    name = name.ifBlank { number },
+                                    number = number,
+                                    accountName = account
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (linkedGmail.isNotBlank()) {
+            runQuery(linkedGmail)
+        }
+        if (!preferLinkedGmailOnly && results.size < 200) {
+            runQuery(null)
+        }
+        return results.values.toList()
+    }
+
+    fun saveContactToGmail(context: Context, name: String, number: String): Boolean {
+        if (name.isBlank() || number.isBlank()) return false
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+
+        val linkedGmail = getLinkedGmail(context)
+        return try {
+            val ops = ArrayList<ContentProviderOperation>()
+            val rawBuilder = ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+            if (linkedGmail.isNotBlank()) {
+                rawBuilder
+                    .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, "com.google")
+                    .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, linkedGmail)
+            } else {
+                rawBuilder
+                    .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                    .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+            }
+            ops.add(rawBuilder.build())
+
+            ops.add(
+                ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                    .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                    .withValue(
+                        ContactsContract.Data.MIMETYPE,
+                        ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE
+                    )
+                    .withValue(
+                        ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME,
+                        name.trim()
+                    )
+                    .build()
+            )
+
+            ops.add(
+                ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                    .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                    .withValue(
+                        ContactsContract.Data.MIMETYPE,
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE
+                    )
+                    .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, number.trim())
+                    .withValue(
+                        ContactsContract.CommonDataKinds.Phone.TYPE,
+                        ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                    )
+                    .build()
+            )
+
+            context.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

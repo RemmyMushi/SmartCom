@@ -44,12 +44,7 @@ class CallerProfileActivity : AppCompatActivity() {
         val hero = findViewById<LinearLayout>(R.id.llProfileHero)
         hero.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#141922"), 18)
 
-        val avatar = findViewById<TextView>(R.id.tvProfileAvatar)
-        avatar.text = UiHelpers.initialFor(displayName)
-        avatar.background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(displayName))
-
-        findViewById<TextView>(R.id.tvProfileName).text = displayName
-        findViewById<TextView>(R.id.tvProfileNumber).text = phoneNumber
+        refreshHeader()
 
         val btnCall = findViewById<TextView>(R.id.btnProfileCall)
         val btnMsg = findViewById<TextView>(R.id.btnProfileMessage)
@@ -73,7 +68,46 @@ class CallerProfileActivity : AppCompatActivity() {
             Toast.makeText(this, "Number copied", Toast.LENGTH_SHORT).show()
         }
 
+        if (!ContactAndCallStore.isSavedInContacts(this, phoneNumber)) {
+            val btnSaveGmail = TextView(this).apply {
+                val gmail = ContactAndCallStore.getLinkedGmail(this@CallerProfileActivity)
+                text = if (gmail.isNotBlank()) "Save Contact to $gmail" else "Save to Contacts"
+                setTextColor(Color.parseColor("#90CAF9"))
+                textSize = 13f
+                gravity = Gravity.CENTER
+                background = UiHelpers.makeRoundedDrawable(
+                    this@CallerProfileActivity,
+                    Color.parseColor("#142942"),
+                    12
+                )
+                val pad = UiHelpers.dp(this@CallerProfileActivity, 10)
+                setPadding(pad, pad, pad, pad)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = UiHelpers.dp(this@CallerProfileActivity, 10)
+                }
+                setOnClickListener {
+                    DialpadSheet.showSaveContactDialog(this@CallerProfileActivity, phoneNumber) {
+                        displayName = ContactAndCallStore.resolveContactName(this@CallerProfileActivity, phoneNumber)
+                        refreshHeader()
+                        visibility = android.view.View.GONE
+                    }
+                }
+            }
+            hero.addView(btnSaveGmail)
+        }
+
         renderCallHistory()
+    }
+
+    private fun refreshHeader() {
+        val avatar = findViewById<TextView>(R.id.tvProfileAvatar)
+        avatar.text = UiHelpers.initialFor(displayName)
+        avatar.background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(displayName))
+        findViewById<TextView>(R.id.tvProfileName).text = displayName
+        findViewById<TextView>(R.id.tvProfileNumber).text = phoneNumber
     }
 
     private fun renderCallHistory() {
@@ -90,7 +124,12 @@ class CallerProfileActivity : AppCompatActivity() {
                 text = "No call records found for this contact yet."
                 setTextColor(Color.parseColor("#8A94A6"))
                 textSize = 14f
-                setPadding(UiHelpers.dp(this@CallerProfileActivity, 12), UiHelpers.dp(this@CallerProfileActivity, 16), 0, 0)
+                setPadding(
+                    UiHelpers.dp(this@CallerProfileActivity, 12),
+                    UiHelpers.dp(this@CallerProfileActivity, 16),
+                    0,
+                    0
+                )
             }
             container.addView(empty)
             return
@@ -154,15 +193,22 @@ class CallerProfileActivity : AppCompatActivity() {
             mid.addView(tvType)
             mid.addView(tvDate)
 
-            val tvDur = TextView(this).apply {
-                text = if (rec.type == CallLog.Calls.MISSED_TYPE) "Missed" else UiHelpers.formatDuration(rec.durationSec)
-                setTextColor(accentColor)
-                textSize = 13f
+            val durLabel = if (rec.type == CallLog.Calls.MISSED_TYPE) {
+                "Missed"
+            } else {
+                UiHelpers.formatDuration(rec.durationSec)
             }
 
             row.addView(tvArrow)
             row.addView(mid)
-            row.addView(tvDur)
+            if (durLabel.isNotBlank()) {
+                val tvDur = TextView(this).apply {
+                    text = durLabel
+                    setTextColor(accentColor)
+                    textSize = 13f
+                }
+                row.addView(tvDur)
+            }
             container.addView(row)
         }
     }

@@ -1,13 +1,8 @@
 package com.smartcomm.app
 
-import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
-import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -85,7 +80,7 @@ object UiHelpers {
     }
 
     fun formatDuration(seconds: Long): String {
-        if (seconds <= 0L) return "0s"
+        if (seconds <= 0L) return ""
         val mins = seconds / 60
         val secs = seconds % 60
         return if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
@@ -116,13 +111,6 @@ object UiHelpers {
     }
 
     fun placeCall(context: Context, number: String) {
-        if (number.isBlank()) return
-        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
-            PackageManager.PERMISSION_GRANTED
-        val action = if (hasPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        val intent = Intent(action, Uri.parse("tel:${Uri.encode(number)}")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
+        SimManager.placeCallWithSimPrompt(context, number)
     }
 }

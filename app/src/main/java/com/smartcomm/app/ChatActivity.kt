@@ -45,6 +45,7 @@ class ChatActivity : AppCompatActivity() {
     private lateinit var etInput: EditText
     private lateinit var tvQuotedPreview: TextView
     private lateinit var tvImagePreview: TextView
+    private lateinit var tvSimSelector: TextView
 
     private val imagePicker = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -80,6 +81,7 @@ class ChatActivity : AppCompatActivity() {
         etInput = findViewById(R.id.etChatInput)
         tvQuotedPreview = findViewById(R.id.tvChatQuotedPreview)
         tvImagePreview = findViewById(R.id.tvChatImagePreview)
+        tvSimSelector = findViewById(R.id.tvChatSimSelector)
 
         findViewById<TextView>(R.id.btnChatBack).setOnClickListener { finish() }
 
@@ -110,6 +112,19 @@ class ChatActivity : AppCompatActivity() {
 
         etInput.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1A1E24"), 21)
 
+        tvSimSelector.background = UiHelpers.makeRoundedDrawable(
+            this,
+            Color.parseColor("#1A2B44"),
+            12,
+            Color.parseColor("#2E4A75")
+        )
+        tvSimSelector.setOnClickListener {
+            SimManager.showSmsSimPickerDialog(this) { chosen ->
+                refreshSimSelector()
+                Toast.makeText(this, "Default SMS line set to ${chosen.fullLabel}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         val btnSend = findViewById<TextView>(R.id.btnChatSend)
         btnSend.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 21)
         btnSend.setOnClickListener { sendCurrentMessage() }
@@ -123,6 +138,7 @@ class ChatActivity : AppCompatActivity() {
             tvImagePreview.visibility = View.GONE
         }
 
+        refreshSimSelector()
         renderMessages()
     }
 
@@ -135,6 +151,7 @@ class ChatActivity : AppCompatActivity() {
             IntentFilter("com.smartcomm.app.NEW_MESSAGE"),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        refreshSimSelector()
         renderMessages()
     }
 
@@ -146,13 +163,24 @@ class ChatActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshSimSelector() {
+        if (SimManager.hasMultipleSims(this)) {
+            val sim = SimManager.getSelectedSmsSim(this)
+            tvSimSelector.text = "${sim?.shortLabel ?: "SIM 1"} ▾"
+            tvSimSelector.visibility = View.VISIBLE
+        } else {
+            tvSimSelector.visibility = View.GONE
+        }
+    }
+
     private fun sendCurrentMessage() {
         val text = etInput.text.toString().trim()
         if (text.isBlank() && selectedImageUri == null) {
             Toast.makeText(this, "Type a message or attach a photo", Toast.LENGTH_SHORT).show()
             return
         }
-        SmartRouter.sendMessage(this, contactNumber, text, quotedText, selectedImageUri)
+        val subId = SimManager.getSelectedSmsSubId(this)
+        SmartRouter.sendMessage(this, contactNumber, text, quotedText, selectedImageUri, null, subId)
         etInput.text.clear()
         quotedText = null
         selectedImageUri = null
@@ -171,7 +199,12 @@ class ChatActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor("#8A94A6"))
                 gravity = Gravity.CENTER
                 textSize = 13f
-                setPadding(UiHelpers.dp(this@ChatActivity, 20), UiHelpers.dp(this@ChatActivity, 32), UiHelpers.dp(this@ChatActivity, 20), 0)
+                setPadding(
+                    UiHelpers.dp(this@ChatActivity, 20),
+                    UiHelpers.dp(this@ChatActivity, 32),
+                    UiHelpers.dp(this@ChatActivity, 20),
+                    0
+                )
             }
             llContainer.addView(empty)
             return
@@ -295,7 +328,15 @@ class ChatActivity : AppCompatActivity() {
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
                     "Retry Sending Now" -> {
-                        SmartRouter.sendMessage(this, contactNumber, msg.body, null, null, msg.id)
+                        SmartRouter.sendMessage(
+                            this,
+                            contactNumber,
+                            msg.body,
+                            null,
+                            null,
+                            msg.id,
+                            msg.subscriptionId
+                        )
                         Toast.makeText(this, "Retrying message...", Toast.LENGTH_SHORT).show()
                     }
                     "Quote & Reply" -> {

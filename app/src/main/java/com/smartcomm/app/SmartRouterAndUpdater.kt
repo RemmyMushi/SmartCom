@@ -6,9 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
-import android.telephony.SmsManager
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.work.CoroutineWorker
@@ -41,7 +39,8 @@ data class ChatMessage(
     val hasMedia: Boolean = false,
     val id: String = UUID.randomUUID().toString(),
     val status: Int = MessageStatus.DISPATCHED,
-    val quotedText: String? = null
+    val quotedText: String? = null,
+    val subscriptionId: Int = -1
 )
 
 data class SmsGroup(
@@ -188,8 +187,15 @@ object SmartRouter {
         text: String,
         quotedText: String?,
         imageUri: Uri?,
-        existingMsgId: String? = null
+        existingMsgId: String? = null,
+        subscriptionId: Int = -1
     ) {
+        val effectiveSubId = if (subscriptionId > 0) {
+            subscriptionId
+        } else {
+            SimManager.getSelectedSmsSubId(context)
+        }
+
         val formattedBody = if (!quotedText.isNullOrBlank()) {
             "Re: \"${quotedText.take(60)}\"\n$text"
         } else {
@@ -218,7 +224,8 @@ object SmartRouter {
                     hasMedia = true,
                     id = msgId,
                     status = MessageStatus.DISPATCHED,
-                    quotedText = quotedText
+                    quotedText = quotedText,
+                    subscriptionId = effectiveSubId
                 )
             )
             notifyUi(context)
@@ -242,7 +249,8 @@ object SmartRouter {
                     hasMedia = false,
                     id = msgId,
                     status = MessageStatus.QUEUED_RETRY,
-                    quotedText = quotedText
+                    quotedText = quotedText,
+                    subscriptionId = effectiveSubId
                 )
             )
             scheduleRetryInFiveMinutes(context)
@@ -260,18 +268,14 @@ object SmartRouter {
                 hasMedia = false,
                 id = msgId,
                 status = MessageStatus.SENT_TO_CARRIER,
-                quotedText = quotedText
+                quotedText = quotedText,
+                subscriptionId = effectiveSubId
             )
         )
         notifyUi(context)
 
         try {
-            val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                SmsManager.getDefault()
-            }
+            val smsManager = SimManager.getSmsManagerForSubId(context, effectiveSubId)
             val parts = smsManager.divideMessage(formattedBody)
             val sentIntents = ArrayList<PendingIntent>()
             val deliveryIntents = ArrayList<PendingIntent>()
@@ -353,7 +357,8 @@ class SmsRetryWorker(appContext: Context, params: WorkerParameters) :
                 text = msg.body,
                 quotedText = null,
                 imageUri = null,
-                existingMsgId = msg.id
+                existingMsgId = msg.id,
+                subscriptionId = msg.subscriptionId
             )
         }
         return Result.success()
@@ -380,7 +385,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.1.0"
+    const val CURRENT_VERSION = "2.2.0"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {

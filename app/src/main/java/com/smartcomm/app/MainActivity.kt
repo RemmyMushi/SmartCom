@@ -1,6 +1,8 @@
 package com.smartcomm.app
 
 import android.Manifest
+import android.accounts.AccountManager
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.role.RoleManager
 import android.content.BroadcastReceiver
@@ -38,6 +40,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private var sessionUnlocked = false
+        private const val FILTER_GMAIL_CONTACTS = -99
     }
 
     private enum class ActiveTab { CALLS, MESSAGES, GROUPS, SECURITY }
@@ -54,7 +57,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llFrequentContacts: LinearLayout
     private lateinit var svMainContent: ScrollView
     private lateinit var llMainList: LinearLayout
-    private lateinit var btnDialpadFab: TextView
+    private lateinit var btnDialpadFab: ImageView
 
     private lateinit var tabCalls: TextView
     private lateinit var tabMessages: TextView
@@ -66,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         ContactAndCallStore.syncSystemSmsIfNeeded(this)
         refreshCurrentTab()
+        promptGmailLinkOnFirstLaunchIfNeeded()
     }
 
     private val roleLauncher = registerForActivityResult(
@@ -73,6 +77,19 @@ class MainActivity : AppCompatActivity() {
     ) {
         ContactAndCallStore.syncSystemSmsIfNeeded(this)
         refreshCurrentTab()
+    }
+
+    private val gmailAccountLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val accountName = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.trim()
+            if (!accountName.isNullOrBlank()) {
+                ContactAndCallStore.saveLinkedGmail(this, accountName)
+                Toast.makeText(this, "Linked Gmail: $accountName", Toast.LENGTH_LONG).show()
+                refreshCurrentTab()
+            }
+        }
     }
 
     private val newMessageReceiver = object : BroadcastReceiver() {
@@ -117,7 +134,9 @@ class MainActivity : AppCompatActivity() {
         })
 
         btnQuickAction.setOnClickListener { showQuickActionMenu() }
-        btnDialpadFab.setOnClickListener { showDialOrComposeDialog() }
+        btnDialpadFab.setOnClickListener {
+            DialpadSheet.show(this) { refreshCurrentTab() }
+        }
 
         tabCalls.setOnClickListener { switchTab(ActiveTab.CALLS) }
         tabMessages.setOnClickListener { switchTab(ActiveTab.MESSAGES) }
@@ -156,6 +175,39 @@ class MainActivity : AppCompatActivity() {
         try {
             unregisterReceiver(newMessageReceiver)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun promptGmailLinkOnFirstLaunchIfNeeded() {
+        if (ContactAndCallStore.hasPromptedGmailSetup(this)) return
+        if (ContactAndCallStore.getLinkedGmail(this).isNotBlank()) return
+        if (isFinishing) return
+
+        ContactAndCallStore.markGmailPrompted(this)
+        AlertDialog.Builder(this)
+            .setTitle("Link Your Gmail Account")
+            .setMessage(
+                "Choose your Gmail account so SmartComm can show your online synced Google Contacts and automatically save every new contact to that email."
+            )
+            .setPositiveButton("Select Gmail") { _, _ -> launchGmailAccountPicker() }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun launchGmailAccountPicker() {
+        try {
+            val intent = AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                "Choose your Gmail account for SmartComm contacts",
+                null,
+                null,
+                null
+            )
+            gmailAccountLauncher.launch(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No Google Account picker found on this device", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -199,8 +251,10 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.RECEIVE_SMS,
             Manifest.permission.READ_SMS,
             Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_PHONE_NUMBERS,
             Manifest.permission.CALL_PHONE
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -238,8 +292,13 @@ class MainActivity : AppCompatActivity() {
     private fun renderCallsTab() {
         renderCallFilters()
         renderFrequentContacts()
-
         llMainList.removeAllViews()
+
+        if (callFilter == FILTER_GMAIL_CONTACTS) {
+            renderGmailContactsList()
+            return
+        }
+
         val allLogs = ContactAndCallStore.getCallLogs(this, callFilter)
         val filtered = if (searchQuery.isBlank()) {
             allLogs
@@ -250,10 +309,28 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        if (searchQuery.isNotBlank()) {
+            val matchedContacts = ContactAndCallStore.getSyncedContacts(this, searchQuery).take(8)
+            if (matchedContacts.isNotEmpty()) {
+                val tvHeader = TextView(this).apply {
+                    text = "Synced Contacts"
+                    setTextColor(Color.parseColor("#4FC3F7"))
+                    textSize = 13f
+                    setPadding(0, UiHelpers.dp(this@MainActivity, 6), 0, UiHelpers.dp(this@MainActivity, 8))
+                }
+                llMainList.addView(tvHeader)
+                for (entry in matchedContacts) {
+                    llMainList.addView(createContactRow(entry))
+                }
+            }
+        }
+
         if (filtered.isEmpty()) {
-            addEmptyMessage(
-                "No call records shown.\nIf this is your first launch, tap Security > Allow permissions & Default SMS."
-            )
+            if (searchQuery.isBlank()) {
+                addEmptyMessage(
+                    "No call records shown.\nIf this is your first launch, tap Security > Allow permissions & Default SMS."
+                )
+            }
             return
         }
 
@@ -312,9 +389,14 @@ class MainActivity : AppCompatActivity() {
                 CallLog.Calls.MISSED_TYPE -> Pair("↙", Color.parseColor("#EF5350"))
                 else -> Pair("•", Color.parseColor("#FFA726"))
             }
-            val durText = if (rec.type == CallLog.Calls.MISSED_TYPE) "Missed" else UiHelpers.formatDuration(rec.durationSec)
+            val durText = if (rec.type == CallLog.Calls.MISSED_TYPE) {
+                "Missed"
+            } else {
+                UiHelpers.formatDuration(rec.durationSec)
+            }
+            val timeText = UiHelpers.formatTimeShort(rec.date)
             val tvSub = TextView(this).apply {
-                text = "$arrow  ${UiHelpers.formatTimeShort(rec.date)}  •  $durText"
+                text = if (durText.isNotBlank()) "$arrow  $timeText  •  $durText" else "$arrow  $timeText"
                 setTextColor(arrowColor)
                 textSize = 12f
             }
@@ -333,7 +415,12 @@ class MainActivity : AppCompatActivity() {
                     16,
                     Color.parseColor("#2A3548")
                 )
-                setPadding(UiHelpers.dp(this@MainActivity, 12), UiHelpers.dp(this@MainActivity, 7), UiHelpers.dp(this@MainActivity, 12), UiHelpers.dp(this@MainActivity, 7))
+                setPadding(
+                    UiHelpers.dp(this@MainActivity, 12),
+                    UiHelpers.dp(this@MainActivity, 7),
+                    UiHelpers.dp(this@MainActivity, 12),
+                    UiHelpers.dp(this@MainActivity, 7)
+                )
                 setOnClickListener { UiHelpers.placeCall(this@MainActivity, rec.number) }
             }
 
@@ -344,13 +431,114 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderGmailContactsList() {
+        val gmail = ContactAndCallStore.getLinkedGmail(this)
+        if (gmail.isNotBlank()) {
+            val banner = TextView(this).apply {
+                text = "Synced with Gmail: $gmail"
+                setTextColor(Color.parseColor("#4FC3F7"))
+                textSize = 12f
+                setPadding(0, UiHelpers.dp(this@MainActivity, 4), 0, UiHelpers.dp(this@MainActivity, 10))
+            }
+            llMainList.addView(banner)
+        } else {
+            llMainList.addView(
+                createDarkButton("Link Gmail Account for Cloud Contacts", "#1D6BFF") {
+                    launchGmailAccountPicker()
+                }
+            )
+        }
+
+        val contacts = ContactAndCallStore.getSyncedContacts(this, searchQuery, preferLinkedGmailOnly = false)
+        if (contacts.isEmpty()) {
+            addEmptyMessage("No contacts found yet. Tap '+' at the top right to save a contact to your Gmail.")
+            return
+        }
+
+        for (entry in contacts) {
+            llMainList.addView(createContactRow(entry))
+        }
+    }
+
+    private fun createContactRow(entry: ContactEntry): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val vPad = UiHelpers.dp(this@MainActivity, 10)
+            setPadding(0, vPad, 0, vPad)
+            setOnClickListener { openCallerProfile(entry.number, entry.name) }
+        }
+
+        val avatar = TextView(this).apply {
+            text = UiHelpers.initialFor(entry.name)
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(entry.name))
+            layoutParams = LinearLayout.LayoutParams(
+                UiHelpers.dp(this@MainActivity, 44),
+                UiHelpers.dp(this@MainActivity, 44)
+            )
+        }
+
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = UiHelpers.dp(this@MainActivity, 12)
+                marginEnd = UiHelpers.dp(this@MainActivity, 8)
+            }
+        }
+
+        val tvName = TextView(this).apply {
+            text = entry.name
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            isSingleLine = true
+        }
+        val accountTag = if (!entry.accountName.isNullOrBlank()) "  •  ${entry.accountName}" else ""
+        val tvSub = TextView(this).apply {
+            text = "${entry.number}$accountTag"
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 12f
+            isSingleLine = true
+        }
+        info.addView(tvName)
+        info.addView(tvSub)
+
+        val btnCall = TextView(this).apply {
+            text = "Call"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(
+                this@MainActivity,
+                Color.parseColor("#1A2230"),
+                16,
+                Color.parseColor("#2A3548")
+            )
+            setPadding(
+                UiHelpers.dp(this@MainActivity, 12),
+                UiHelpers.dp(this@MainActivity, 7),
+                UiHelpers.dp(this@MainActivity, 12),
+                UiHelpers.dp(this@MainActivity, 7)
+            )
+            setOnClickListener { UiHelpers.placeCall(this@MainActivity, entry.number) }
+        }
+
+        row.addView(avatar)
+        row.addView(info)
+        row.addView(btnCall)
+        return row
+    }
+
     private fun renderCallFilters() {
         llFilterBar.removeAllViews()
         val pills = listOf(
             Pair("All", null),
             Pair("Missed", CallLog.Calls.MISSED_TYPE),
             Pair("Incoming", CallLog.Calls.INCOMING_TYPE),
-            Pair("Outgoing", CallLog.Calls.OUTGOING_TYPE)
+            Pair("Outgoing", CallLog.Calls.OUTGOING_TYPE),
+            Pair("Gmail Contacts", FILTER_GMAIL_CONTACTS)
         )
         for ((label, filterVal) in pills) {
             val selected = (callFilter == filterVal)
@@ -386,6 +574,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderFrequentContacts() {
         llFrequentContacts.removeAllViews()
+        if (callFilter == FILTER_GMAIL_CONTACTS) {
+            hsvFrequent.visibility = View.GONE
+            return
+        }
         val freq = ContactAndCallStore.getFrequentContacts(this, 8)
         if (freq.isEmpty()) {
             hsvFrequent.visibility = View.GONE
@@ -460,7 +652,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (filtered.isEmpty()) {
-            addEmptyMessage("No conversations yet.\nTap the blue + button or dialpad icon to start an encrypted SmartComm chat.")
+            addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a SmartComm chat.")
             return
         }
 
@@ -625,6 +817,9 @@ class MainActivity : AppCompatActivity() {
     private fun renderSecurityTab() {
         llMainList.removeAllViews()
 
+        val linkedGmail = ContactAndCallStore.getLinkedGmail(this)
+        val apiConfigured = MessageStore.getCallerApiUrl(this).startsWith("https://")
+
         val shieldCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = UiHelpers.makeRoundedDrawable(
@@ -652,7 +847,8 @@ class MainActivity : AppCompatActivity() {
             text = "• Hardware AES-256-GCM Encrypted Storage: ACTIVE\n" +
                 "• Keystore & SHA-256 Verified Updater: ACTIVE\n" +
                 "• Strict HTTPS / Anti-MITM Proxy Block: ACTIVE\n" +
-                "• Cloud & USB Data Extraction Backup: BLOCKED"
+                "• Caller ID API: ${if (apiConfigured) "CONFIGURED" else "NOT SET"}\n" +
+                "• Contact Sync Gmail: ${if (linkedGmail.isNotBlank()) linkedGmail else "NOT LINKED"}"
             setTextColor(Color.parseColor("#B3E5FC"))
             textSize = 12f
             setPadding(0, UiHelpers.dp(this@MainActivity, 8), 0, 0)
@@ -660,6 +856,28 @@ class MainActivity : AppCompatActivity() {
         shieldCard.addView(tvShieldTitle)
         shieldCard.addView(tvShieldDetails)
         llMainList.addView(shieldCard)
+
+        llMainList.addView(
+            createDarkButton(
+                if (linkedGmail.isNotBlank()) "Gmail Sync: $linkedGmail (Tap to Change)"
+                else "Sign In / Link Gmail for Online Contacts",
+                if (linkedGmail.isNotBlank()) "#1B5E20" else "#1D6BFF"
+            ) {
+                launchGmailAccountPicker()
+            }
+        )
+
+        if (SimManager.hasMultipleSims(this)) {
+            val currentSmsSim = SimManager.getSelectedSmsSim(this)
+            llMainList.addView(
+                createDarkButton(
+                    "Default SMS Line: ${currentSmsSim?.fullLabel ?: "SIM 1"}",
+                    "#1E2530"
+                ) {
+                    SimManager.showSmsSimPickerDialog(this) { renderSecurityTab() }
+                }
+            )
+        }
 
         val lockEnabled = SecurityVault.isAppLockEnabled(this)
         llMainList.addView(
@@ -689,7 +907,7 @@ class MainActivity : AppCompatActivity() {
 
         llMainList.addView(createDarkButton("Set as Default SMS App", "#1D6BFF") { requestDefaultSmsRole() })
         llMainList.addView(createDarkButton("Enable Caller ID Call Screening", "#1E2530") { requestCallScreeningRole() })
-        llMainList.addView(createDarkButton("Configure Caller ID API Key (Encrypted)", "#1E2530") { showCallerApiDialog() })
+        llMainList.addView(createDarkButton("Configure Caller ID API URL & Key (Encrypted)", "#1E2530") { showCallerApiDialog() })
         llMainList.addView(createDarkButton("Check for Verified GitHub Update", "#1E2530") {
             ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
         })
@@ -720,7 +938,12 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 14f
             gravity = Gravity.CENTER
-            setPadding(UiHelpers.dp(this@MainActivity, 20), UiHelpers.dp(this@MainActivity, 40), UiHelpers.dp(this@MainActivity, 20), 0)
+            setPadding(
+                UiHelpers.dp(this@MainActivity, 20),
+                UiHelpers.dp(this@MainActivity, 40),
+                UiHelpers.dp(this@MainActivity, 20),
+                0
+            )
         }
         llMainList.addView(tv)
     }
@@ -742,38 +965,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showQuickActionMenu() {
-        val items = arrayOf("New Conversation / Dial Number", "Create Monthly SMS Group", "Check for Verified Update")
+        val items = arrayOf(
+            "Open Dialpad / New Message",
+            "Save New Contact to Gmail",
+            "Create Monthly SMS Group",
+            "Check for Verified Update"
+        )
         AlertDialog.Builder(this)
             .setTitle("SmartComm Actions")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showDialOrComposeDialog()
-                    1 -> showCreateGroupDialog()
-                    2 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+                    0 -> DialpadSheet.show(this) { refreshCurrentTab() }
+                    1 -> DialpadSheet.showSaveContactDialog(this) { refreshCurrentTab() }
+                    2 -> showCreateGroupDialog()
+                    3 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
                 }
             }
-            .show()
-    }
-
-    private fun showDialOrComposeDialog() {
-        val etNumber = EditText(this).apply {
-            hint = "Enter phone number (e.g. +255...)"
-            inputType = android.text.InputType.TYPE_CLASS_PHONE
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Dial or Message Contact")
-            .setView(etNumber)
-            .setPositiveButton("Message") { _, _ ->
-                val num = etNumber.text.toString().trim()
-                if (num.isNotBlank()) {
-                    openChat(num, ContactAndCallStore.resolveContactName(this, num))
-                }
-            }
-            .setNeutralButton("Call") { _, _ ->
-                val num = etNumber.text.toString().trim()
-                if (num.isNotBlank()) UiHelpers.placeCall(this, num)
-            }
-            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -811,11 +1018,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(40, 20, 40, 10)
         }
         val etUrl = EditText(this).apply {
-            hint = "HTTPS API Endpoint URL"
+            hint = "Paste your HTTPS Apps Script Web App URL"
             setText(MessageStore.getCallerApiUrl(this@MainActivity))
         }
         val etKey = EditText(this).apply {
-            hint = "API Key (stored with AES-256)"
+            hint = "Secret API Key (stored with AES-256)"
             setText(MessageStore.getCallerApiKey(this@MainActivity))
         }
         layout.addView(etUrl)
@@ -832,6 +1039,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 MessageStore.saveCallerApi(this, url, etKey.text.toString())
                 Toast.makeText(this, "Caller ID API saved securely", Toast.LENGTH_SHORT).show()
+                if (activeTab == ActiveTab.SECURITY) renderSecurityTab()
             }
             .setNegativeButton("Cancel", null)
             .show()
