@@ -7,16 +7,20 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.CallLog
 import android.provider.Telephony
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
-import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,92 +31,124 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var etRecipient: EditText
-    private lateinit var etMessage: EditText
-    private lateinit var tvQuotedPreview: TextView
-    private lateinit var tvImagePreview: TextView
-    private lateinit var llMessagesContainer: LinearLayout
+    companion object {
+        private var sessionUnlocked = false
+    }
 
-    private var quotedText: String? = null
-    private var selectedImageUri: Uri? = null
+    private enum class ActiveTab { CALLS, MESSAGES, GROUPS, SECURITY }
+
+    private var activeTab = ActiveTab.CALLS
+    private var callFilter: Int? = null
+    private var searchQuery: String = ""
+
+    private lateinit var etSearch: EditText
+    private lateinit var btnQuickAction: TextView
+    private lateinit var hsvFilters: HorizontalScrollView
+    private lateinit var llFilterBar: LinearLayout
+    private lateinit var hsvFrequent: HorizontalScrollView
+    private lateinit var llFrequentContacts: LinearLayout
+    private lateinit var svMainContent: ScrollView
+    private lateinit var llMainList: LinearLayout
+    private lateinit var btnDialpadFab: TextView
+
+    private lateinit var tabCalls: TextView
+    private lateinit var tabMessages: TextView
+    private lateinit var tabGroups: TextView
+    private lateinit var tabSecurity: TextView
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) {
+        ContactAndCallStore.syncSystemSmsIfNeeded(this)
+        refreshCurrentTab()
+    }
 
     private val roleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { }
-
-    private val imagePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            selectedImageUri = uri
-            tvImagePreview.text = "Photo attached — will auto-switch to MMS (Tap to remove)"
-            tvImagePreview.visibility = View.VISIBLE
-        }
+    ) {
+        ContactAndCallStore.syncSystemSmsIfNeeded(this)
+        refreshCurrentTab()
     }
 
     private val newMessageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            refreshMessages()
+            if (activeTab == ActiveTab.MESSAGES) {
+                renderMessagesTab()
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SecurityVault.applyScreenProtection(this)
         setContentView(R.layout.activity_main)
 
-        etRecipient = findViewById(R.id.etRecipient)
-        etMessage = findViewById(R.id.etMessage)
-        tvQuotedPreview = findViewById(R.id.tvQuotedPreview)
-        tvImagePreview = findViewById(R.id.tvImagePreview)
-        llMessagesContainer = findViewById(R.id.llMessagesContainer)
+        etSearch = findViewById(R.id.etSearch)
+        btnQuickAction = findViewById(R.id.btnQuickAction)
+        hsvFilters = findViewById(R.id.hsvFilters)
+        llFilterBar = findViewById(R.id.llFilterBar)
+        hsvFrequent = findViewById(R.id.hsvFrequent)
+        llFrequentContacts = findViewById(R.id.llFrequentContacts)
+        svMainContent = findViewById(R.id.svMainContent)
+        llMainList = findViewById(R.id.llMainList)
+        btnDialpadFab = findViewById(R.id.btnDialpadFab)
+
+        tabCalls = findViewById(R.id.tabCalls)
+        tabMessages = findViewById(R.id.tabMessages)
+        tabGroups = findViewById(R.id.tabGroups)
+        tabSecurity = findViewById(R.id.tabSecurity)
+
+        etSearch.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1A1E24"), 23)
+        btnQuickAction.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 14)
+        btnDialpadFab.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 18)
+
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                searchQuery = s?.toString()?.trim().orEmpty()
+                refreshCurrentTab()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnQuickAction.setOnClickListener { showQuickActionMenu() }
+        btnDialpadFab.setOnClickListener { showDialOrComposeDialog() }
+
+        tabCalls.setOnClickListener { switchTab(ActiveTab.CALLS) }
+        tabMessages.setOnClickListener { switchTab(ActiveTab.MESSAGES) }
+        tabGroups.setOnClickListener { switchTab(ActiveTab.GROUPS) }
+        tabSecurity.setOnClickListener { switchTab(ActiveTab.SECURITY) }
 
         requestRequiredPermissions()
         scheduleMonthlyGroupsWorker()
         ForceUpdater.checkForForceUpdate(this)
 
-        findViewById<Button>(R.id.btnDefaultSms).setOnClickListener { requestDefaultSmsRole() }
-        findViewById<Button>(R.id.btnDefaultCallerId).setOnClickListener { requestCallScreeningRole() }
-        findViewById<Button>(R.id.btnCallerApi).setOnClickListener { showCallerApiDialog() }
-        findViewById<Button>(R.id.btnCall).setOnClickListener { placePhoneCall() }
-        findViewById<Button>(R.id.btnAttachImage).setOnClickListener { imagePickerLauncher.launch("image/*") }
-        findViewById<Button>(R.id.btnSend).setOnClickListener { sendSmartMessage() }
-        findViewById<Button>(R.id.btnAddGroup).setOnClickListener { showCreateGroupDialog() }
-        findViewById<Button>(R.id.btnManageGroups).setOnClickListener { showManageGroupsDialog() }
-
-        tvQuotedPreview.setOnClickListener {
-            quotedText = null
-            tvQuotedPreview.visibility = View.GONE
+        if (SecurityVault.isAppLockEnabled(this) && !sessionUnlocked) {
+            enforceBiometricLock()
+        } else {
+            handleExternalSmsIntent(intent)
+            switchTab(ActiveTab.CALLS)
         }
-
-        tvImagePreview.setOnClickListener {
-            selectedImageUri = null
-            tvImagePreview.visibility = View.GONE
-        }
-
-        refreshMessages()
     }
 
     override fun onResume() {
         super.onResume()
+        SecurityVault.applyScreenProtection(this)
         ContextCompat.registerReceiver(
             this,
             newMessageReceiver,
             IntentFilter("com.smartcomm.app.NEW_MESSAGE"),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        refreshMessages()
+        if (!SecurityVault.isAppLockEnabled(this) || sessionUnlocked) {
+            ContactAndCallStore.syncSystemSmsIfNeeded(this)
+            refreshCurrentTab()
+        }
     }
 
     override fun onPause() {
@@ -123,12 +159,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun enforceBiometricLock() {
+        svMainContent.visibility = View.INVISIBLE
+        SecurityVault.promptBiometricUnlock(
+            this,
+            onSuccess = {
+                sessionUnlocked = true
+                svMainContent.visibility = View.VISIBLE
+                handleExternalSmsIntent(intent)
+                switchTab(ActiveTab.CALLS)
+            },
+            onFailure = {
+                if (!isFinishing) {
+                    AlertDialog.Builder(this)
+                        .setTitle("SmartComm Locked")
+                        .setMessage("Authentication is required to protect your messages and call logs.")
+                        .setCancelable(false)
+                        .setPositiveButton("Unlock") { _, _ -> enforceBiometricLock() }
+                        .setNegativeButton("Exit") { _, _ -> finish() }
+                        .show()
+                }
+            }
+        )
+    }
+
+    private fun handleExternalSmsIntent(inIntent: Intent?) {
+        val action = inIntent?.action ?: return
+        if (action == Intent.ACTION_SENDTO || action == Intent.ACTION_SEND) {
+            val target = inIntent.data?.schemeSpecificPart?.trim().orEmpty()
+            if (target.isNotBlank()) {
+                openChat(target, ContactAndCallStore.resolveContactName(this, target))
+            }
+        }
+    }
+
     private fun requestRequiredPermissions() {
         val perms = mutableListOf(
             Manifest.permission.SEND_SMS,
             Manifest.permission.RECEIVE_SMS,
             Manifest.permission.READ_SMS,
             Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.CALL_PHONE
         )
@@ -136,6 +207,574 @@ class MainActivity : AppCompatActivity() {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun switchTab(tab: ActiveTab) {
+        activeTab = tab
+        val activeColor = Color.parseColor("#1D6BFF")
+        val inactiveColor = Color.parseColor("#8A94A6")
+
+        tabCalls.setTextColor(if (tab == ActiveTab.CALLS) activeColor else inactiveColor)
+        tabMessages.setTextColor(if (tab == ActiveTab.MESSAGES) activeColor else inactiveColor)
+        tabGroups.setTextColor(if (tab == ActiveTab.GROUPS) activeColor else inactiveColor)
+        tabSecurity.setTextColor(if (tab == ActiveTab.SECURITY) activeColor else inactiveColor)
+
+        hsvFilters.visibility = if (tab == ActiveTab.CALLS) View.VISIBLE else View.GONE
+        hsvFrequent.visibility = if (tab == ActiveTab.CALLS) View.VISIBLE else View.GONE
+        btnDialpadFab.visibility = if (tab == ActiveTab.CALLS || tab == ActiveTab.MESSAGES) View.VISIBLE else View.GONE
+
+        refreshCurrentTab()
+    }
+
+    private fun refreshCurrentTab() {
+        when (activeTab) {
+            ActiveTab.CALLS -> renderCallsTab()
+            ActiveTab.MESSAGES -> renderMessagesTab()
+            ActiveTab.GROUPS -> renderGroupsTab()
+            ActiveTab.SECURITY -> renderSecurityTab()
+        }
+    }
+
+    private fun renderCallsTab() {
+        renderCallFilters()
+        renderFrequentContacts()
+
+        llMainList.removeAllViews()
+        val allLogs = ContactAndCallStore.getCallLogs(this, callFilter)
+        val filtered = if (searchQuery.isBlank()) {
+            allLogs
+        } else {
+            allLogs.filter {
+                it.name.contains(searchQuery, ignoreCase = true) ||
+                    it.number.contains(searchQuery, ignoreCase = true)
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            addEmptyMessage(
+                "No call records shown.\nIf this is your first launch, tap Security > Allow permissions & Default SMS."
+            )
+            return
+        }
+
+        var currentHeader = ""
+        for (rec in filtered) {
+            val header = UiHelpers.dayGroupHeader(rec.date)
+            if (header != currentHeader) {
+                currentHeader = header
+                val tvHeader = TextView(this).apply {
+                    text = header
+                    setTextColor(Color.parseColor("#8A94A6"))
+                    textSize = 13f
+                    setPadding(0, UiHelpers.dp(this@MainActivity, 12), 0, UiHelpers.dp(this@MainActivity, 8))
+                }
+                llMainList.addView(tvHeader)
+            }
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                val vPad = UiHelpers.dp(this@MainActivity, 10)
+                setPadding(0, vPad, 0, vPad)
+                setOnClickListener { openCallerProfile(rec.number, rec.name) }
+            }
+
+            val avatar = TextView(this).apply {
+                text = UiHelpers.initialFor(rec.name)
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                gravity = Gravity.CENTER
+                background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(rec.name))
+                layoutParams = LinearLayout.LayoutParams(
+                    UiHelpers.dp(this@MainActivity, 46),
+                    UiHelpers.dp(this@MainActivity, 46)
+                )
+            }
+
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = UiHelpers.dp(this@MainActivity, 12)
+                    marginEnd = UiHelpers.dp(this@MainActivity, 8)
+                }
+            }
+
+            val tvName = TextView(this).apply {
+                text = rec.name
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                isSingleLine = true
+            }
+
+            val (arrow, arrowColor) = when (rec.type) {
+                CallLog.Calls.OUTGOING_TYPE -> Pair("↗", Color.parseColor("#4FC3F7"))
+                CallLog.Calls.INCOMING_TYPE -> Pair("↙", Color.parseColor("#4CAF50"))
+                CallLog.Calls.MISSED_TYPE -> Pair("↙", Color.parseColor("#EF5350"))
+                else -> Pair("•", Color.parseColor("#FFA726"))
+            }
+            val durText = if (rec.type == CallLog.Calls.MISSED_TYPE) "Missed" else UiHelpers.formatDuration(rec.durationSec)
+            val tvSub = TextView(this).apply {
+                text = "$arrow  ${UiHelpers.formatTimeShort(rec.date)}  •  $durText"
+                setTextColor(arrowColor)
+                textSize = 12f
+            }
+
+            info.addView(tvName)
+            info.addView(tvSub)
+
+            val btnCallRow = TextView(this).apply {
+                text = "Call"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                background = UiHelpers.makeRoundedDrawable(
+                    this@MainActivity,
+                    Color.parseColor("#1A2230"),
+                    16,
+                    Color.parseColor("#2A3548")
+                )
+                setPadding(UiHelpers.dp(this@MainActivity, 12), UiHelpers.dp(this@MainActivity, 7), UiHelpers.dp(this@MainActivity, 12), UiHelpers.dp(this@MainActivity, 7))
+                setOnClickListener { UiHelpers.placeCall(this@MainActivity, rec.number) }
+            }
+
+            row.addView(avatar)
+            row.addView(info)
+            row.addView(btnCallRow)
+            llMainList.addView(row)
+        }
+    }
+
+    private fun renderCallFilters() {
+        llFilterBar.removeAllViews()
+        val pills = listOf(
+            Pair("All", null),
+            Pair("Missed", CallLog.Calls.MISSED_TYPE),
+            Pair("Incoming", CallLog.Calls.INCOMING_TYPE),
+            Pair("Outgoing", CallLog.Calls.OUTGOING_TYPE)
+        )
+        for ((label, filterVal) in pills) {
+            val selected = (callFilter == filterVal)
+            val pill = TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(if (selected) Color.WHITE else Color.parseColor("#C5CEDB"))
+                background = UiHelpers.makeRoundedDrawable(
+                    this@MainActivity,
+                    if (selected) Color.parseColor("#1D6BFF") else Color.parseColor("#1C212A"),
+                    20
+                )
+                setPadding(
+                    UiHelpers.dp(this@MainActivity, 16),
+                    UiHelpers.dp(this@MainActivity, 8),
+                    UiHelpers.dp(this@MainActivity, 16),
+                    UiHelpers.dp(this@MainActivity, 8)
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = UiHelpers.dp(this@MainActivity, 8)
+                }
+                setOnClickListener {
+                    callFilter = filterVal
+                    renderCallsTab()
+                }
+            }
+            llFilterBar.addView(pill)
+        }
+    }
+
+    private fun renderFrequentContacts() {
+        llFrequentContacts.removeAllViews()
+        val freq = ContactAndCallStore.getFrequentContacts(this, 8)
+        if (freq.isEmpty()) {
+            hsvFrequent.visibility = View.GONE
+            return
+        }
+        hsvFrequent.visibility = View.VISIBLE
+        for ((name, number) in freq) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    UiHelpers.dp(this@MainActivity, 76),
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = UiHelpers.dp(this@MainActivity, 6)
+                }
+                setOnClickListener { openCallerProfile(number, name) }
+            }
+
+            val circle = TextView(this).apply {
+                text = UiHelpers.initialFor(name)
+                setTextColor(Color.WHITE)
+                textSize = 24f
+                gravity = Gravity.CENTER
+                background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(name))
+                layoutParams = LinearLayout.LayoutParams(
+                    UiHelpers.dp(this@MainActivity, 60),
+                    UiHelpers.dp(this@MainActivity, 60)
+                )
+            }
+
+            val tvName = TextView(this).apply {
+                text = name.split(" ").firstOrNull() ?: name
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                isSingleLine = true
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = UiHelpers.dp(this@MainActivity, 6)
+                }
+            }
+
+            val tvLabel = TextView(this).apply {
+                text = "Mobile"
+                setTextColor(Color.parseColor("#8A94A6"))
+                textSize = 10f
+                gravity = Gravity.CENTER
+            }
+
+            item.addView(circle)
+            item.addView(tvName)
+            item.addView(tvLabel)
+            llFrequentContacts.addView(item)
+        }
+    }
+
+    private fun renderMessagesTab() {
+        llMainList.removeAllViews()
+        ContactAndCallStore.syncSystemSmsIfNeeded(this)
+        val allThreads = MessageStore.getThreads(this)
+        val filtered = if (searchQuery.isBlank()) {
+            allThreads
+        } else {
+            allThreads.filter {
+                it.displayName.contains(searchQuery, ignoreCase = true) ||
+                    it.displayNumber.contains(searchQuery, ignoreCase = true) ||
+                    it.lastMessage.body.contains(searchQuery, ignoreCase = true)
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            addEmptyMessage("No conversations yet.\nTap the blue + button or dialpad icon to start an encrypted SmartComm chat.")
+            return
+        }
+
+        for (thread in filtered) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#11151C"), 14)
+                val pad = UiHelpers.dp(this@MainActivity, 12)
+                setPadding(pad, pad, pad, pad)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
+                }
+                setOnClickListener { openChat(thread.displayNumber, thread.displayName) }
+            }
+
+            val avatar = TextView(this).apply {
+                text = UiHelpers.initialFor(thread.displayName)
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                gravity = Gravity.CENTER
+                background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(thread.displayName))
+                layoutParams = LinearLayout.LayoutParams(
+                    UiHelpers.dp(this@MainActivity, 46),
+                    UiHelpers.dp(this@MainActivity, 46)
+                )
+                setOnClickListener { openCallerProfile(thread.displayNumber, thread.displayName) }
+            }
+
+            val mid = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = UiHelpers.dp(this@MainActivity, 12)
+                }
+            }
+
+            val topLine = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val tvName = TextView(this).apply {
+                text = thread.displayName
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                isSingleLine = true
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val tvTime = TextView(this).apply {
+                text = UiHelpers.formatTimeShort(thread.lastMessage.timestamp)
+                setTextColor(Color.parseColor("#8A94A6"))
+                textSize = 11f
+            }
+            topLine.addView(tvName)
+            topLine.addView(tvTime)
+
+            val bottomLine = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = UiHelpers.dp(this@MainActivity, 4)
+                }
+            }
+
+            if (!thread.lastMessage.isIncoming) {
+                val ivTick = ImageView(this).apply {
+                    setImageResource(UiHelpers.statusDrawableRes(thread.lastMessage.status))
+                    layoutParams = LinearLayout.LayoutParams(
+                        UiHelpers.dp(this@MainActivity, 17),
+                        UiHelpers.dp(this@MainActivity, 14)
+                    ).apply {
+                        marginEnd = UiHelpers.dp(this@MainActivity, 5)
+                    }
+                }
+                bottomLine.addView(ivTick)
+            }
+
+            val tvPreview = TextView(this).apply {
+                text = thread.lastMessage.body.replace("\n", " ")
+                setTextColor(Color.parseColor("#9AA4B2"))
+                textSize = 13f
+                isSingleLine = true
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            bottomLine.addView(tvPreview)
+
+            mid.addView(topLine)
+            mid.addView(bottomLine)
+            row.addView(avatar)
+            row.addView(mid)
+            llMainList.addView(row)
+        }
+    }
+
+    private fun renderGroupsTab() {
+        llMainList.removeAllViews()
+
+        val btnNewGroup = createDarkButton("+ Create Monthly SMS Group", "#1D6BFF") {
+            showCreateGroupDialog()
+        }
+        llMainList.addView(btnNewGroup)
+
+        val groups = MessageStore.getGroups(this)
+        if (groups.isEmpty()) {
+            addEmptyMessage("No monthly scheduled groups yet.\nCreate a group to send individual automated SMS messages every 30 days.")
+            return
+        }
+
+        groups.forEachIndexed { idx, group ->
+            if (searchQuery.isNotBlank() &&
+                !group.name.contains(searchQuery, ignoreCase = true) &&
+                !group.messageTemplate.contains(searchQuery, ignoreCase = true)
+            ) {
+                return@forEachIndexed
+            }
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#141922"), 16)
+                val pad = UiHelpers.dp(this@MainActivity, 16)
+                setPadding(pad, pad, pad, pad)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(0, UiHelpers.dp(this@MainActivity, 10), 0, 0)
+                }
+                setOnClickListener { showGroupActionsDialog(groups, idx) }
+            }
+
+            val tvTitle = TextView(this).apply {
+                text = "${group.name}  (${group.recipients.size} recipients)"
+                setTextColor(Color.WHITE)
+                textSize = 16f
+            }
+            val tvBody = TextView(this).apply {
+                text = group.messageTemplate
+                setTextColor(Color.parseColor("#9AA4B2"))
+                textSize = 13f
+                setPadding(0, UiHelpers.dp(this@MainActivity, 6), 0, UiHelpers.dp(this@MainActivity, 6))
+            }
+            val tvHint = TextView(this).apply {
+                text = "Auto-sends monthly  •  Tap to Send Now, Edit, or Delete"
+                setTextColor(Color.parseColor("#4FC3F7"))
+                textSize = 11f
+            }
+
+            card.addView(tvTitle)
+            card.addView(tvBody)
+            card.addView(tvHint)
+            llMainList.addView(card)
+        }
+    }
+
+    private fun renderSecurityTab() {
+        llMainList.removeAllViews()
+
+        val shieldCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiHelpers.makeRoundedDrawable(
+                this@MainActivity,
+                Color.parseColor("#102235"),
+                16,
+                Color.parseColor("#1D6BFF")
+            )
+            val pad = UiHelpers.dp(this@MainActivity, 16)
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 14))
+            }
+        }
+
+        val tvShieldTitle = TextView(this).apply {
+            text = "SmartComm Shield v${ForceUpdater.CURRENT_VERSION}"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+        }
+        val tvShieldDetails = TextView(this).apply {
+            text = "• Hardware AES-256-GCM Encrypted Storage: ACTIVE\n" +
+                "• Keystore & SHA-256 Verified Updater: ACTIVE\n" +
+                "• Strict HTTPS / Anti-MITM Proxy Block: ACTIVE\n" +
+                "• Cloud & USB Data Extraction Backup: BLOCKED"
+            setTextColor(Color.parseColor("#B3E5FC"))
+            textSize = 12f
+            setPadding(0, UiHelpers.dp(this@MainActivity, 8), 0, 0)
+        }
+        shieldCard.addView(tvShieldTitle)
+        shieldCard.addView(tvShieldDetails)
+        llMainList.addView(shieldCard)
+
+        val lockEnabled = SecurityVault.isAppLockEnabled(this)
+        llMainList.addView(
+            createDarkButton(
+                "Biometric / PIN App Lock: ${if (lockEnabled) "ON" else "OFF"}",
+                if (lockEnabled) "#1B5E20" else "#1E2530"
+            ) {
+                SecurityVault.setAppLockEnabled(this, !lockEnabled)
+                sessionUnlocked = true
+                Toast.makeText(this, "App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                renderSecurityTab()
+            }
+        )
+
+        val screenProtected = SecurityVault.isAntiScreenshotEnabled(this)
+        llMainList.addView(
+            createDarkButton(
+                "Anti-Screenshot & Spy Block: ${if (screenProtected) "ON" else "OFF"}",
+                if (screenProtected) "#1B5E20" else "#1E2530"
+            ) {
+                SecurityVault.setAntiScreenshotEnabled(this, !screenProtected)
+                SecurityVault.applyScreenProtection(this)
+                Toast.makeText(this, "Screenshot block ${if (!screenProtected) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                renderSecurityTab()
+            }
+        )
+
+        llMainList.addView(createDarkButton("Set as Default SMS App", "#1D6BFF") { requestDefaultSmsRole() })
+        llMainList.addView(createDarkButton("Enable Caller ID Call Screening", "#1E2530") { requestCallScreeningRole() })
+        llMainList.addView(createDarkButton("Configure Caller ID API Key (Encrypted)", "#1E2530") { showCallerApiDialog() })
+        llMainList.addView(createDarkButton("Check for Verified GitHub Update", "#1E2530") {
+            ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+        })
+    }
+
+    private fun createDarkButton(label: String, hexColor: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor(hexColor), 14)
+            val pad = UiHelpers.dp(this@MainActivity, 14)
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun addEmptyMessage(msg: String) {
+        val tv = TextView(this).apply {
+            text = msg
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(UiHelpers.dp(this@MainActivity, 20), UiHelpers.dp(this@MainActivity, 40), UiHelpers.dp(this@MainActivity, 20), 0)
+        }
+        llMainList.addView(tv)
+    }
+
+    private fun openChat(number: String, name: String) {
+        val i = Intent(this, ChatActivity::class.java).apply {
+            putExtra(ChatActivity.EXTRA_NUMBER, number)
+            putExtra(ChatActivity.EXTRA_NAME, name)
+        }
+        startActivity(i)
+    }
+
+    private fun openCallerProfile(number: String, name: String) {
+        val i = Intent(this, CallerProfileActivity::class.java).apply {
+            putExtra(CallerProfileActivity.EXTRA_NUMBER, number)
+            putExtra(CallerProfileActivity.EXTRA_NAME, name)
+        }
+        startActivity(i)
+    }
+
+    private fun showQuickActionMenu() {
+        val items = arrayOf("New Conversation / Dial Number", "Create Monthly SMS Group", "Check for Verified Update")
+        AlertDialog.Builder(this)
+            .setTitle("SmartComm Actions")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showDialOrComposeDialog()
+                    1 -> showCreateGroupDialog()
+                    2 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+                }
+            }
+            .show()
+    }
+
+    private fun showDialOrComposeDialog() {
+        val etNumber = EditText(this).apply {
+            hint = "Enter phone number (e.g. +255...)"
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Dial or Message Contact")
+            .setView(etNumber)
+            .setPositiveButton("Message") { _, _ ->
+                val num = etNumber.text.toString().trim()
+                if (num.isNotBlank()) {
+                    openChat(num, ContactAndCallStore.resolveContactName(this, num))
+                }
+            }
+            .setNeutralButton("Call") { _, _ ->
+                val num = etNumber.text.toString().trim()
+                if (num.isNotBlank()) UiHelpers.placeCall(this, num)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun requestDefaultSmsRole() {
@@ -166,89 +805,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun placePhoneCall() {
-        val number = etRecipient.text.toString().trim()
-        if (number.isBlank()) {
-            Toast.makeText(this, "Enter a phone number first", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val hasCallPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) ==
-            PackageManager.PERMISSION_GRANTED
-        val action = if (hasCallPerm) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        startActivity(Intent(action, Uri.parse("tel:$number")))
-    }
-
-    private fun sendSmartMessage() {
-        val recipient = etRecipient.text.toString().trim()
-        val text = etMessage.text.toString().trim()
-        if (recipient.isBlank() || (text.isBlank() && selectedImageUri == null)) {
-            Toast.makeText(this, "Enter a number and a message or photo", Toast.LENGTH_SHORT).show()
-            return
-        }
-        try {
-            SmartRouter.sendMessage(this, recipient, text, quotedText, selectedImageUri)
-            etMessage.text.clear()
-            quotedText = null
-            selectedImageUri = null
-            tvQuotedPreview.visibility = View.GONE
-            tvImagePreview.visibility = View.GONE
-            Toast.makeText(this, "Message sent", Toast.LENGTH_SHORT).show()
-            refreshMessages()
-        } catch (e: Exception) {
-            Toast.makeText(this, "Failed to send: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun refreshMessages() {
-        llMessagesContainer.removeAllViews()
-        val messages = MessageStore.getMessages(this)
-        if (messages.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "No messages yet. Incoming and sent texts will appear here."
-                setTextColor(Color.DKGRAY)
-                setPadding(12, 16, 12, 16)
-            }
-            llMessagesContainer.addView(empty)
-            return
-        }
-
-        val fmt = SimpleDateFormat("dd MMM HH:mm", Locale.getDefault())
-        for (msg in messages) {
-            val card = TextView(this).apply {
-                val tag = if (msg.isIncoming) "From" else "To"
-                text = "$tag ${msg.sender}  •  ${fmt.format(Date(msg.timestamp))}\n${msg.body}"
-                setBackgroundColor(if (msg.isIncoming) Color.WHITE else Color.parseColor("#E3F2FD"))
-                setTextColor(Color.parseColor("#212121"))
-                setPadding(24, 20, 24, 20)
-                val params = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-                params.setMargins(0, 0, 0, 14)
-                layoutParams = params
-                setOnClickListener {
-                    etRecipient.setText(msg.sender)
-                    quotedText = msg.body
-                    tvQuotedPreview.text = "Quoting: \"${msg.body.take(50)}\" (Tap to cancel)"
-                    tvQuotedPreview.visibility = View.VISIBLE
-                    Toast.makeText(this@MainActivity, "Quoted message attached", Toast.LENGTH_SHORT).show()
-                }
-            }
-            llMessagesContainer.addView(card)
-        }
-    }
-
     private fun showCallerApiDialog() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 20, 40, 10)
         }
         val etUrl = EditText(this).apply {
-            hint = "API Endpoint URL (e.g. https://api.example.com/lookup)"
+            hint = "HTTPS API Endpoint URL"
             setText(MessageStore.getCallerApiUrl(this@MainActivity))
         }
         val etKey = EditText(this).apply {
-            hint = "API Key (optional)"
+            hint = "API Key (stored with AES-256)"
             setText(MessageStore.getCallerApiKey(this@MainActivity))
         }
         layout.addView(etUrl)
@@ -257,9 +824,14 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Caller ID API Setup")
             .setView(layout)
-            .setPositiveButton("Save") { _, _ ->
-                MessageStore.saveCallerApi(this, etUrl.text.toString(), etKey.text.toString())
-                Toast.makeText(this, "Caller ID API saved", Toast.LENGTH_SHORT).show()
+            .setPositiveButton("Save Encrypted") { _, _ ->
+                val url = etUrl.text.toString().trim()
+                if (url.isNotBlank() && !url.startsWith("https://")) {
+                    Toast.makeText(this, "Blocked: Only secure HTTPS URLs are permitted", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                MessageStore.saveCallerApi(this, url, etKey.text.toString())
+                Toast.makeText(this, "Caller ID API saved securely", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -293,28 +865,15 @@ class MainActivity : AppCompatActivity() {
                 MessageStore.saveGroups(this, groups)
                 scheduleMonthlyGroupsWorker()
                 Toast.makeText(this, "Group '$name' saved", Toast.LENGTH_SHORT).show()
+                if (activeTab == ActiveTab.GROUPS) renderGroupsTab()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun showManageGroupsDialog() {
-        val groups = MessageStore.getGroups(this)
-        if (groups.isEmpty()) {
-            Toast.makeText(this, "No groups yet. Tap '+ New Group' first.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = groups.map { "${it.name} (${it.recipients.size} recipients)" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Select a Group")
-            .setItems(labels) { _, index -> showGroupActionsDialog(groups, index) }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
     private fun showGroupActionsDialog(groups: MutableList<SmsGroup>, index: Int) {
         val group = groups[index]
-        val actions = arrayOf("Send Group Message Now", "Edit Recipients", "Delete Group")
+        val actions = arrayOf("Send Group Message Now", "Edit Recipients", "Edit Message Text", "Delete Group")
         AlertDialog.Builder(this)
             .setTitle(group.name)
             .setItems(actions) { _, which ->
@@ -327,9 +886,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "Sending to ${group.recipients.size} recipients...", Toast.LENGTH_SHORT).show()
                     }
                     1 -> {
-                        val etNums = EditText(this).apply {
-                            setText(group.recipients.joinToString(", "))
-                        }
+                        val etNums = EditText(this).apply { setText(group.recipients.joinToString(", ")) }
                         AlertDialog.Builder(this)
                             .setTitle("Edit Recipients (comma-separated)")
                             .setView(etNums)
@@ -339,14 +896,28 @@ class MainActivity : AppCompatActivity() {
                                     etNums.text.toString().split(",").map { it.trim() }.filter { it.isNotBlank() }
                                 )
                                 MessageStore.saveGroups(this, groups)
-                                Toast.makeText(this, "Recipients updated", Toast.LENGTH_SHORT).show()
+                                renderGroupsTab()
                             }
                             .setNegativeButton("Cancel", null)
                             .show()
                     }
                     2 -> {
+                        val etMsg = EditText(this).apply { setText(group.messageTemplate) }
+                        AlertDialog.Builder(this)
+                            .setTitle("Edit Monthly Message")
+                            .setView(etMsg)
+                            .setPositiveButton("Update") { _, _ ->
+                                groups[index] = group.copy(messageTemplate = etMsg.text.toString().trim())
+                                MessageStore.saveGroups(this, groups)
+                                renderGroupsTab()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    3 -> {
                         groups.removeAt(index)
                         MessageStore.saveGroups(this, groups)
+                        renderGroupsTab()
                         Toast.makeText(this, "Group deleted", Toast.LENGTH_SHORT).show()
                     }
                 }

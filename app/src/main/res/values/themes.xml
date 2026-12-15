@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SmartCommDark" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#1D6BFF</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#2979FF</item>
+        <item name="android:windowBackground">#090B0E</item>
+        <item name="android:statusBarColor">#090B0E</item>
+        <item name="android:navigationBarColor">#0F1217</item>
+    </style>
+</resources>

@@ -2,14 +2,19 @@ package com.smartcomm.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.telephony.SmsManager
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
@@ -17,13 +22,26 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+object MessageStatus {
+    const val QUEUED_RETRY = 0     // Loading cycle (retrying every 5 min)
+    const val SENT_TO_CARRIER = 1  // First-half tick (submitted to carrier)
+    const val DISPATCHED = 2       // First-full tick (dispatched to recipient)
+    const val DELIVERED = 3        // Second-half tick (delivered to handset)
+    const val READ = 4             // Second-full tick (read / replied)
+}
 
 data class ChatMessage(
     val sender: String,
     val body: String,
     val isIncoming: Boolean,
     val timestamp: Long,
-    val hasMedia: Boolean = false
+    val hasMedia: Boolean = false,
+    val id: String = UUID.randomUUID().toString(),
+    val status: Int = MessageStatus.DISPATCHED,
+    val quotedText: String? = null
 )
 
 data class SmsGroup(
@@ -38,43 +56,129 @@ object MessageStore {
     private const val PREFS = "smartcomm_prefs"
     private val gson = Gson()
 
+    @Synchronized
+    fun saveAllMessages(context: Context, list: List<ChatMessage>) {
+        val encrypted = SecurityVault.encrypt(gson.toJson(list))
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString("messages", encrypted).apply()
+    }
+
+    @Synchronized
     fun saveMessage(context: Context, msg: ChatMessage) {
         val list = getMessages(context).toMutableList()
+        list.removeAll { it.id == msg.id }
         list.add(0, msg)
-        if (list.size > 200) list.removeAt(list.lastIndex)
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("messages", gson.toJson(list)).apply()
+        list.sortByDescending { it.timestamp }
+        saveAllMessages(context, list.take(400))
     }
 
+    @Synchronized
     fun getMessages(context: Context): List<ChatMessage> {
-        val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("messages", null) ?: return emptyList()
-        val type = object : TypeToken<List<ChatMessage>>() {}.type
-        return gson.fromJson(json, type) ?: emptyList()
+        val json = SecurityVault.decrypt(raw)
+        if (json.isBlank()) return emptyList()
+        return try {
+            val type = object : TypeToken<List<ChatMessage>>() {}.type
+            gson.fromJson(json, type) ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
+    @Synchronized
+    fun updateMessageStatus(context: Context, msgId: String, newStatus: Int) {
+        val list = getMessages(context).toMutableList()
+        val idx = list.indexOfFirst { it.id == msgId }
+        if (idx >= 0) {
+            val current = list[idx]
+            if (newStatus == MessageStatus.QUEUED_RETRY || newStatus > current.status) {
+                list[idx] = current.copy(status = newStatus)
+                saveAllMessages(context, list)
+            }
+        }
+    }
+
+    @Synchronized
+    fun markOutgoingAsReadForContact(context: Context, senderNumber: String) {
+        val targetKey = ContactAndCallStore.normalizeNumber(senderNumber)
+        val list = getMessages(context).toMutableList()
+        var updated = false
+        for (i in list.indices) {
+            val m = list[i]
+            if (!m.isIncoming &&
+                ContactAndCallStore.normalizeNumber(m.sender) == targetKey &&
+                m.status >= MessageStatus.DISPATCHED &&
+                m.status < MessageStatus.READ
+            ) {
+                list[i] = m.copy(status = MessageStatus.READ)
+                updated = true
+            }
+        }
+        if (updated) saveAllMessages(context, list)
+    }
+
+    fun getThreads(context: Context): List<ContactThread> {
+        val all = getMessages(context)
+        val grouped = LinkedHashMap<String, MutableList<ChatMessage>>()
+        for (msg in all) {
+            val key = ContactAndCallStore.normalizeNumber(msg.sender)
+            grouped.getOrPut(key) { mutableListOf() }.add(msg)
+        }
+        return grouped.map { (key, msgs) ->
+            val latest = msgs.maxByOrNull { it.timestamp } ?: msgs.first()
+            val displayName = ContactAndCallStore.resolveContactName(context, latest.sender)
+            ContactThread(key, latest.sender, displayName, latest, msgs.size)
+        }.sortedByDescending { it.lastMessage.timestamp }
+    }
+
+    fun getMessagesForContact(context: Context, number: String): List<ChatMessage> {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        return getMessages(context)
+            .filter { ContactAndCallStore.normalizeNumber(it.sender) == key }
+            .sortedBy { it.timestamp }
+    }
+
+    @Synchronized
     fun saveGroups(context: Context, groups: List<SmsGroup>) {
+        val encrypted = SecurityVault.encrypt(gson.toJson(groups))
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("groups", gson.toJson(groups)).apply()
+            .edit().putString("groups", encrypted).apply()
     }
 
+    @Synchronized
     fun getGroups(context: Context): MutableList<SmsGroup> {
-        val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("groups", null) ?: return mutableListOf()
-        val type = object : TypeToken<MutableList<SmsGroup>>() {}.type
-        return gson.fromJson(json, type) ?: mutableListOf()
+        val json = SecurityVault.decrypt(raw)
+        if (json.isBlank()) return mutableListOf()
+        return try {
+            val type = object : TypeToken<MutableList<SmsGroup>>() {}.type
+            gson.fromJson(json, type) ?: mutableListOf()
+        } catch (_: Exception) {
+            mutableListOf()
+        }
     }
 
     fun saveCallerApi(context: Context, url: String, key: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("caller_url", url.trim()).putString("caller_key", key.trim()).apply()
+            .edit()
+            .putString("caller_url", SecurityVault.encrypt(url.trim()))
+            .putString("caller_key", SecurityVault.encrypt(key.trim()))
+            .apply()
     }
 
-    fun getCallerApiUrl(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("caller_url", "") ?: ""
+    fun getCallerApiUrl(context: Context): String {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("caller_url", "") ?: ""
+        return SecurityVault.decrypt(raw)
+    }
 
-    fun getCallerApiKey(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("caller_key", "") ?: ""
+    fun getCallerApiKey(context: Context): String {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("caller_key", "") ?: ""
+        return SecurityVault.decrypt(raw)
+    }
 }
 
 object SmartRouter {
@@ -83,13 +187,15 @@ object SmartRouter {
         recipient: String,
         text: String,
         quotedText: String?,
-        imageUri: Uri?
+        imageUri: Uri?,
+        existingMsgId: String? = null
     ) {
         val formattedBody = if (!quotedText.isNullOrBlank()) {
             "Re: \"${quotedText.take(60)}\"\n$text"
         } else {
             text
         }
+        val msgId = existingMsgId ?: UUID.randomUUID().toString()
 
         if (imageUri != null) {
             val mmsIntent = Intent(Intent.ACTION_SEND).apply {
@@ -99,12 +205,67 @@ object SmartRouter {
                 putExtra(Intent.EXTRA_STREAM, imageUri)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(mmsIntent, "Send MMS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(
+                Intent.createChooser(mmsIntent, "Send MMS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
             MessageStore.saveMessage(
                 context,
-                ChatMessage(recipient, "[MMS Photo] $formattedBody", false, System.currentTimeMillis(), true)
+                ChatMessage(
+                    sender = recipient,
+                    body = "[MMS Photo] $formattedBody",
+                    isIncoming = false,
+                    timestamp = System.currentTimeMillis(),
+                    hasMedia = true,
+                    id = msgId,
+                    status = MessageStatus.DISPATCHED,
+                    quotedText = quotedText
+                )
             )
-        } else {
+            notifyUi(context)
+            return
+        }
+
+        val airplaneOn = Settings.Global.getInt(
+            context.contentResolver,
+            Settings.Global.AIRPLANE_MODE_ON,
+            0
+        ) != 0
+
+        if (airplaneOn) {
+            MessageStore.saveMessage(
+                context,
+                ChatMessage(
+                    sender = recipient,
+                    body = formattedBody,
+                    isIncoming = false,
+                    timestamp = System.currentTimeMillis(),
+                    hasMedia = false,
+                    id = msgId,
+                    status = MessageStatus.QUEUED_RETRY,
+                    quotedText = quotedText
+                )
+            )
+            scheduleRetryInFiveMinutes(context)
+            notifyUi(context)
+            return
+        }
+
+        MessageStore.saveMessage(
+            context,
+            ChatMessage(
+                sender = recipient,
+                body = formattedBody,
+                isIncoming = false,
+                timestamp = System.currentTimeMillis(),
+                hasMedia = false,
+                id = msgId,
+                status = MessageStatus.SENT_TO_CARRIER,
+                quotedText = quotedText
+            )
+        )
+        notifyUi(context)
+
+        try {
             val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 context.getSystemService(SmsManager::class.java)
             } else {
@@ -112,12 +273,90 @@ object SmartRouter {
                 SmsManager.getDefault()
             }
             val parts = smsManager.divideMessage(formattedBody)
-            smsManager.sendMultipartTextMessage(recipient, null, parts, null, null)
-            MessageStore.saveMessage(
-                context,
-                ChatMessage(recipient, formattedBody, false, System.currentTimeMillis(), false)
+            val sentIntents = ArrayList<PendingIntent>()
+            val deliveryIntents = ArrayList<PendingIntent>()
+
+            for (i in parts.indices) {
+                val isLast = (i == parts.lastIndex)
+                val sentIntent = Intent(context, SmsStatusReceiver::class.java).apply {
+                    action = SmsStatusReceiver.ACTION_SMS_SENT
+                    putExtra(SmsStatusReceiver.EXTRA_MSG_ID, msgId)
+                    putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLast)
+                }
+                val deliveryIntent = Intent(context, SmsStatusReceiver::class.java).apply {
+                    action = SmsStatusReceiver.ACTION_SMS_DELIVERED
+                    putExtra(SmsStatusReceiver.EXTRA_MSG_ID, msgId)
+                    putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLast)
+                }
+                val baseCode = (msgId.hashCode() and 0x0FFFFFFF) + i * 2
+                sentIntents.add(
+                    PendingIntent.getBroadcast(
+                        context,
+                        baseCode,
+                        sentIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+                deliveryIntents.add(
+                    PendingIntent.getBroadcast(
+                        context,
+                        baseCode + 1,
+                        deliveryIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+            }
+
+            smsManager.sendMultipartTextMessage(
+                recipient,
+                null,
+                parts,
+                sentIntents,
+                deliveryIntents
+            )
+        } catch (_: Exception) {
+            MessageStore.updateMessageStatus(context, msgId, MessageStatus.QUEUED_RETRY)
+            scheduleRetryInFiveMinutes(context)
+            notifyUi(context)
+        }
+    }
+
+    fun scheduleRetryInFiveMinutes(context: Context) {
+        val req = OneTimeWorkRequestBuilder<SmsRetryWorker>()
+            .setInitialDelay(5, TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "smartcomm_sms_retry_5m",
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+    }
+
+    fun notifyUi(context: Context) {
+        context.sendBroadcast(
+            Intent("com.smartcomm.app.NEW_MESSAGE").setPackage(context.packageName)
+        )
+    }
+}
+
+class SmsRetryWorker(appContext: Context, params: WorkerParameters) :
+    CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val pending = MessageStore.getMessages(applicationContext)
+            .filter { !it.isIncoming && !it.hasMedia && it.status == MessageStatus.QUEUED_RETRY }
+        if (pending.isEmpty()) return Result.success()
+
+        for (msg in pending) {
+            SmartRouter.sendMessage(
+                context = applicationContext,
+                recipient = msg.sender,
+                text = msg.body,
+                quotedText = null,
+                imageUri = null,
+                existingMsgId = msg.id
             )
         }
+        return Result.success()
     }
 }
 
@@ -141,10 +380,10 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    private const val CURRENT_VERSION = "2.0.0"
+    const val CURRENT_VERSION = "2.1.0"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
-    fun checkForForceUpdate(activity: Activity) {
+    fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {
         Thread {
             try {
                 val conn = URL(RELEASES_API).openConnection() as HttpURLConnection
@@ -155,28 +394,35 @@ object ForceUpdater {
 
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 val latestTag = json.optString("tag_name").removePrefix("v").trim()
-                if (latestTag.isBlank() || latestTag == CURRENT_VERSION) return@Thread
+                if (latestTag.isBlank() || latestTag == CURRENT_VERSION) {
+                    if (showUpToDateToast) {
+                        activity.runOnUiThread {
+                            Toast.makeText(activity, "SmartComm v$CURRENT_VERSION is up to date", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    return@Thread
+                }
 
                 val assets = json.optJSONArray("assets") ?: return@Thread
                 var apkUrl = ""
+                var shaUrl = ""
                 for (i in 0 until assets.length()) {
                     val asset = assets.getJSONObject(i)
                     val name = asset.optString("name")
-                    if (name.endsWith(".apk")) {
-                        apkUrl = asset.optString("browser_download_url")
-                        break
-                    }
+                    val dlUrl = asset.optString("browser_download_url")
+                    if (name.endsWith(".apk")) apkUrl = dlUrl
+                    if (name.endsWith(".sha256")) shaUrl = dlUrl
                 }
-                if (apkUrl.isBlank()) return@Thread
+                if (!isAllowedUpdateUrl(apkUrl)) return@Thread
 
                 activity.runOnUiThread {
                     if (!activity.isFinishing) {
                         AlertDialog.Builder(activity)
-                            .setTitle("Mandatory Update Available (v$latestTag)")
-                            .setMessage("A new version of SmartComm is required to continue. Tap Update Now to download and install.")
+                            .setTitle("Mandatory Security Update (v$latestTag)")
+                            .setMessage("A verified update for SmartComm is ready. Tap Update Now to download, verify its cryptographic signature, and install.")
                             .setCancelable(false)
                             .setPositiveButton("Update Now") { _, _ ->
-                                downloadAndInstall(activity, apkUrl)
+                                downloadVerifyAndInstall(activity, apkUrl, shaUrl)
                             }
                             .show()
                     }
@@ -186,14 +432,36 @@ object ForceUpdater {
         }.start()
     }
 
-    private fun downloadAndInstall(activity: Activity, apkUrl: String) {
-        Toast.makeText(activity, "Downloading SmartComm update...", Toast.LENGTH_LONG).show()
+    private fun isAllowedUpdateUrl(url: String): Boolean {
+        return url.startsWith("https://github.com/RemmyMushi/SmartCom/") ||
+            url.startsWith("https://objects.githubusercontent.com/")
+    }
+
+    private fun downloadVerifyAndInstall(activity: Activity, apkUrl: String, shaUrl: String) {
+        Toast.makeText(activity, "Downloading & verifying SmartComm update...", Toast.LENGTH_LONG).show()
         Thread {
+            val outFile = File(activity.externalCacheDir, "smartcomm-update.apk")
             try {
-                val outFile = File(activity.externalCacheDir, "smartcomm-update.apk")
                 URL(apkUrl).openStream().use { input ->
                     outFile.outputStream().use { output -> input.copyTo(output) }
                 }
+
+                if (shaUrl.isNotBlank() && isAllowedUpdateUrl(shaUrl)) {
+                    val expectedHash = URL(shaUrl).readText().trim().split(Regex("\\s+")).firstOrNull() ?: ""
+                    val actualHash = SecurityVault.sha256File(outFile)
+                    if (expectedHash.isNotBlank() && !expectedHash.equals(actualHash, ignoreCase = true)) {
+                        outFile.delete()
+                        showBlockedDialog(activity, "SHA-256 integrity mismatch. The file may have been altered in transit and was deleted.")
+                        return@Thread
+                    }
+                }
+
+                if (!SecurityVault.verifyApkSignatureMatchesCurrent(activity, outFile)) {
+                    outFile.delete()
+                    showBlockedDialog(activity, "Keystore signature mismatch. This APK was not signed by your private release key and was blocked.")
+                    return@Thread
+                }
+
                 val apkUri = FileProvider.getUriForFile(
                     activity,
                     "${activity.packageName}.fileprovider",
@@ -205,10 +473,23 @@ object ForceUpdater {
                 }
                 activity.runOnUiThread { activity.startActivity(installIntent) }
             } catch (e: Exception) {
+                outFile.delete()
                 activity.runOnUiThread {
-                    Toast.makeText(activity, "Update download failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(activity, "Update failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
+    }
+
+    private fun showBlockedDialog(activity: Activity, reason: String) {
+        activity.runOnUiThread {
+            if (!activity.isFinishing) {
+                AlertDialog.Builder(activity)
+                    .setTitle("Security Alert: Update Blocked")
+                    .setMessage(reason)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
     }
 }

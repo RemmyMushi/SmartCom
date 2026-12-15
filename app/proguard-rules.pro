@@ -1,0 +1,5 @@
+-keepattributes Signature, *Annotation*, InnerClasses, EnclosingMethod
+-keep class com.smartcomm.app.ChatMessage { *; }
+-keep class com.smartcomm.app.SmsGroup { *; }
+-keep class com.smartcomm.app.SmsRetryWorker { *; }
+-keep class com.smartcomm.app.GroupSchedulerWorker { *; }

@@ -21,13 +21,13 @@ class SmsReceiver : BroadcastReceiver() {
                         sender = sender,
                         body = body.toString(),
                         isIncoming = true,
-                        timestamp = System.currentTimeMillis()
+                        timestamp = System.currentTimeMillis(),
+                        status = MessageStatus.READ
                     )
                 )
+                MessageStore.markOutgoingAsReadForContact(context, sender)
             }
-            context.sendBroadcast(
-                Intent("com.smartcomm.app.NEW_MESSAGE").setPackage(context.packageName)
-            )
+            SmartRouter.notifyUi(context)
         }
     }
 }

@@ -38,16 +38,19 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleRelease
 
-      - name: Prepare Release Info
+      - name: Prepare Release Info & SHA-256 Hash
         id: version
         run: |
           VER=$(grep 'versionName' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           echo "tag=v$VER" >> $GITHUB_OUTPUT
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/SmartComm.apk
+          sha256sum app/build/outputs/apk/release/SmartComm.apk | awk '{print $1}' > app/build/outputs/apk/release/SmartComm.apk.sha256
 
-      - name: Publish GitHub Release
+      - name: Publish Verified GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: SmartComm ${{ steps.version.outputs.tag }}
-          files: app/build/outputs/apk/release/SmartComm.apk
+          files: |
+            app/build/outputs/apk/release/SmartComm.apk
+            app/build/outputs/apk/release/SmartComm.apk.sha256
