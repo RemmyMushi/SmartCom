@@ -313,7 +313,8 @@ object ContactAndCallStore {
                 Telephony.Sms.ADDRESS,
                 Telephony.Sms.BODY,
                 Telephony.Sms.TYPE,
-                Telephony.Sms.DATE
+                Telephony.Sms.DATE,
+                Telephony.Sms.SUBSCRIPTION_ID
             )
             context.contentResolver.query(
                 Telephony.Sms.CONTENT_URI,
@@ -322,12 +323,21 @@ object ContactAndCallStore {
                 null,
                 "${Telephony.Sms.DATE} DESC"
             )?.use { cursor ->
+                val subColIdx = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
                 var count = 0
                 while (cursor.moveToNext() && count < 100) {
                     val address = cursor.getString(0) ?: continue
                     val body = cursor.getString(1) ?: ""
                     val type = cursor.getInt(2)
                     val date = cursor.getLong(3)
+                    val subId = if (subColIdx >= 0) cursor.getInt(subColIdx) else -1
+
+                    val deletedAt = MessageStore.getDeletedTimestamp(context, address)
+                    if (deletedAt > 0L && date <= deletedAt) {
+                        count++
+                        continue
+                    }
+
                     val isIncoming = (type == Telephony.Sms.MESSAGE_TYPE_INBOX)
                     val key = "${normalizeNumber(address)}_${date / 3000}_${body.take(24)}"
                     if (!existingKeys.contains(key)) {
@@ -339,7 +349,8 @@ object ContactAndCallStore {
                                 isIncoming = isIncoming,
                                 timestamp = date,
                                 hasMedia = false,
-                                status = if (isIncoming) MessageStatus.READ else MessageStatus.DISPATCHED
+                                status = if (isIncoming) MessageStatus.READ else MessageStatus.DISPATCHED,
+                                subscriptionId = subId
                             )
                         )
                         changed = true

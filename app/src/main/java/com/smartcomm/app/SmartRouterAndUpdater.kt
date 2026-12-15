@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.provider.Telephony
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.work.CoroutineWorker
@@ -53,6 +54,7 @@ data class SmsGroup(
 
 object MessageStore {
     private const val PREFS = "smartcomm_prefs"
+    private const val PREFS_DELETED = "smartcomm_deleted_threads"
     private val gson = Gson()
 
     @Synchronized
@@ -83,6 +85,60 @@ object MessageStore {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    @Synchronized
+    fun deleteConversation(context: Context, number: String) {
+        val targetKey = ContactAndCallStore.normalizeNumber(number)
+        val remaining = getMessages(context)
+            .filter { ContactAndCallStore.normalizeNumber(it.sender) != targetKey }
+        saveAllMessages(context, remaining)
+
+        context.getSharedPreferences(PREFS_DELETED, Context.MODE_PRIVATE)
+            .edit().putLong("del_$targetKey", System.currentTimeMillis()).apply()
+
+        try {
+            context.contentResolver.query(
+                Telephony.Sms.CONTENT_URI,
+                arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(0)
+                    val addr = cursor.getString(1) ?: continue
+                    if (ContactAndCallStore.normalizeNumber(addr) == targetKey) {
+                        context.contentResolver.delete(
+                            Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, id.toString()),
+                            null,
+                            null
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        MessageNotifications.cancelForContact(context, number)
+        SmartRouter.cancelRetryIfNoPending(context)
+        SmartRouter.notifyUi(context)
+    }
+
+    fun getDeletedTimestamp(context: Context, number: String): Long {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        return context.getSharedPreferences(PREFS_DELETED, Context.MODE_PRIVATE)
+            .getLong("del_$key", 0L)
+    }
+
+    fun getLastIncomingSubIdForContact(context: Context, number: String): Int {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        return getMessages(context)
+            .firstOrNull {
+                it.isIncoming &&
+                    ContactAndCallStore.normalizeNumber(it.sender) == key &&
+                    it.subscriptionId > 0
+            }?.subscriptionId ?: -1
     }
 
     @Synchronized
@@ -181,6 +237,8 @@ object MessageStore {
 }
 
 object SmartRouter {
+    private const val RETRY_WORK_NAME = "smartcomm_sms_retry_5m"
+
     fun sendMessage(
         context: Context,
         recipient: String,
@@ -202,6 +260,12 @@ object SmartRouter {
             text
         }
         val msgId = existingMsgId ?: UUID.randomUUID().toString()
+        val timestamp = if (existingMsgId != null) {
+            MessageStore.getMessages(context).firstOrNull { it.id == existingMsgId }?.timestamp
+                ?: System.currentTimeMillis()
+        } else {
+            System.currentTimeMillis()
+        }
 
         if (imageUri != null) {
             val mmsIntent = Intent(Intent.ACTION_SEND).apply {
@@ -220,7 +284,7 @@ object SmartRouter {
                     sender = recipient,
                     body = "[MMS Photo] $formattedBody",
                     isIncoming = false,
-                    timestamp = System.currentTimeMillis(),
+                    timestamp = timestamp,
                     hasMedia = true,
                     id = msgId,
                     status = MessageStatus.DISPATCHED,
@@ -245,7 +309,7 @@ object SmartRouter {
                     sender = recipient,
                     body = formattedBody,
                     isIncoming = false,
-                    timestamp = System.currentTimeMillis(),
+                    timestamp = timestamp,
                     hasMedia = false,
                     id = msgId,
                     status = MessageStatus.QUEUED_RETRY,
@@ -264,7 +328,7 @@ object SmartRouter {
                 sender = recipient,
                 body = formattedBody,
                 isIncoming = false,
-                timestamp = System.currentTimeMillis(),
+                timestamp = timestamp,
                 hasMedia = false,
                 id = msgId,
                 status = MessageStatus.SENT_TO_CARRIER,
@@ -330,10 +394,18 @@ object SmartRouter {
             .setInitialDelay(5, TimeUnit.MINUTES)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
-            "smartcomm_sms_retry_5m",
+            RETRY_WORK_NAME,
             ExistingWorkPolicy.REPLACE,
             req
         )
+    }
+
+    fun cancelRetryIfNoPending(context: Context) {
+        val hasPending = MessageStore.getMessages(context)
+            .any { !it.isIncoming && !it.hasMedia && it.status == MessageStatus.QUEUED_RETRY }
+        if (!hasPending) {
+            WorkManager.getInstance(context).cancelUniqueWork(RETRY_WORK_NAME)
+        }
     }
 
     fun notifyUi(context: Context) {
@@ -348,7 +420,10 @@ class SmsRetryWorker(appContext: Context, params: WorkerParameters) :
     override suspend fun doWork(): Result {
         val pending = MessageStore.getMessages(applicationContext)
             .filter { !it.isIncoming && !it.hasMedia && it.status == MessageStatus.QUEUED_RETRY }
-        if (pending.isEmpty()) return Result.success()
+        if (pending.isEmpty()) {
+            SmartRouter.cancelRetryIfNoPending(applicationContext)
+            return Result.success()
+        }
 
         for (msg in pending) {
             SmartRouter.sendMessage(
@@ -385,7 +460,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.2.0"
+    const val CURRENT_VERSION = "2.3.0"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {

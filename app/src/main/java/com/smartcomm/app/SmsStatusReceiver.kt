@@ -23,6 +23,7 @@ class SmsStatusReceiver : BroadcastReceiver() {
                 if (resultCode == Activity.RESULT_OK) {
                     if (isLastPart) {
                         MessageStore.updateMessageStatus(context, msgId, MessageStatus.DISPATCHED)
+                        SmartRouter.cancelRetryIfNoPending(context)
                     }
                 } else {
                     MessageStore.updateMessageStatus(context, msgId, MessageStatus.QUEUED_RETRY)

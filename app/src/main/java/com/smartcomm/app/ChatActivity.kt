@@ -10,7 +10,11 @@ import android.content.IntentFilter
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.text.Layout
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.animation.Animation
 import android.view.animation.LinearInterpolator
@@ -33,12 +37,20 @@ class ChatActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_NUMBER = "extra_number"
         const val EXTRA_NAME = "extra_name"
+        const val EXTRA_SUB_ID = "extra_sub_id"
+        private const val PREFS_UI = "smartcomm_chat_ui"
+        private const val KEY_FONT_SP = "chat_font_sp"
     }
 
     private var contactNumber: String = ""
     private var contactName: String = ""
+    private var activeChatSubId: Int = -1
     private var quotedText: String? = null
     private var selectedImageUri: Uri? = null
+    private var chatFontSizeSp: Float = 15f
+
+    private val messageTextViews = mutableListOf<TextView>()
+    private lateinit var scaleDetector: ScaleGestureDetector
 
     private lateinit var svMessages: ScrollView
     private lateinit var llContainer: LinearLayout
@@ -46,6 +58,9 @@ class ChatActivity : AppCompatActivity() {
     private lateinit var tvQuotedPreview: TextView
     private lateinit var tvImagePreview: TextView
     private lateinit var tvSimSelector: TextView
+    private lateinit var tvAvatar: TextView
+    private lateinit var tvChatName: TextView
+    private lateinit var tvChatNumber: TextView
 
     private val imagePicker = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -59,6 +74,11 @@ class ChatActivity : AppCompatActivity() {
 
     private val liveReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val latestIncomingSub = MessageStore.getLastIncomingSubIdForContact(this@ChatActivity, contactNumber)
+            if (latestIncomingSub > 0 && activeChatSubId <= 0) {
+                activeChatSubId = latestIncomingSub
+                refreshSimSelector()
+            }
             renderMessages()
         }
     }
@@ -68,13 +88,9 @@ class ChatActivity : AppCompatActivity() {
         SecurityVault.applyScreenProtection(this)
         setContentView(R.layout.activity_chat)
 
-        contactNumber = intent.getStringExtra(EXTRA_NUMBER) ?: ""
-        val passedName = intent.getStringExtra(EXTRA_NAME)
-        contactName = if (!passedName.isNullOrBlank()) {
-            passedName
-        } else {
-            ContactAndCallStore.resolveContactName(this, contactNumber)
-        }
+        chatFontSizeSp = getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+            .getFloat(KEY_FONT_SP, 15f)
+            .coerceIn(12f, 28f)
 
         svMessages = findViewById(R.id.svChatMessages)
         llContainer = findViewById(R.id.llChatContainer)
@@ -82,15 +98,30 @@ class ChatActivity : AppCompatActivity() {
         tvQuotedPreview = findViewById(R.id.tvChatQuotedPreview)
         tvImagePreview = findViewById(R.id.tvChatImagePreview)
         tvSimSelector = findViewById(R.id.tvChatSimSelector)
+        tvAvatar = findViewById(R.id.tvChatAvatar)
+        tvChatName = findViewById(R.id.tvChatName)
+        tvChatNumber = findViewById(R.id.tvChatNumber)
+
+        scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val next = (chatFontSizeSp * detector.scaleFactor).coerceIn(12f, 28f)
+                    if (kotlin.math.abs(next - chatFontSizeSp) >= 0.15f) {
+                        chatFontSizeSp = next
+                        applyLiveFontScale()
+                    }
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+                        .edit().putFloat(KEY_FONT_SP, chatFontSizeSp).apply()
+                }
+            }
+        )
 
         findViewById<TextView>(R.id.btnChatBack).setOnClickListener { finish() }
-
-        val tvAvatar = findViewById<TextView>(R.id.tvChatAvatar)
-        tvAvatar.text = UiHelpers.initialFor(contactName)
-        tvAvatar.background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(contactName))
-
-        findViewById<TextView>(R.id.tvChatName).text = contactName
-        findViewById<TextView>(R.id.tvChatNumber).text = contactNumber
 
         val openProfile: (View) -> Unit = {
             val i = Intent(this, CallerProfileActivity::class.java).apply {
@@ -120,8 +151,9 @@ class ChatActivity : AppCompatActivity() {
         )
         tvSimSelector.setOnClickListener {
             SimManager.showSmsSimPickerDialog(this) { chosen ->
+                activeChatSubId = chosen.subId
                 refreshSimSelector()
-                Toast.makeText(this, "Default SMS line set to ${chosen.fullLabel}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Replying with ${chosen.fullLabel}", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -138,13 +170,65 @@ class ChatActivity : AppCompatActivity() {
             tvImagePreview.visibility = View.GONE
         }
 
+        bindIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        bindIntent(intent)
+    }
+
+    private fun bindIntent(inIntent: Intent) {
+        contactNumber = inIntent.getStringExtra(EXTRA_NUMBER) ?: ""
+        val passedName = inIntent.getStringExtra(EXTRA_NAME)
+        contactName = if (!passedName.isNullOrBlank()) {
+            passedName
+        } else {
+            ContactAndCallStore.resolveContactName(this, contactNumber)
+        }
+
+        val passedSub = inIntent.getIntExtra(EXTRA_SUB_ID, -1)
+        val lastIncomingSub = MessageStore.getLastIncomingSubIdForContact(this, contactNumber)
+        val activeSims = SimManager.getActiveSims(this)
+
+        activeChatSubId = when {
+            passedSub > 0 && activeSims.any { it.subId == passedSub } -> passedSub
+            lastIncomingSub > 0 && activeSims.any { it.subId == lastIncomingSub } -> lastIncomingSub
+            else -> SimManager.getSelectedSmsSubId(this)
+        }
+
+        tvAvatar.text = UiHelpers.initialFor(contactName)
+        tvAvatar.background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(contactName))
+        tvChatName.text = contactName
+        tvChatNumber.text = contactNumber
+
+        MessageNotifications.cancelForContact(this, contactNumber)
         refreshSimSelector()
         renderMessages()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(ev)
+        if (scaleDetector.isInProgress || ev.pointerCount >= 2) {
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun applyLiveFontScale() {
+        val lineExtra = UiHelpers.dp(this, 3).toFloat()
+        for (tv in messageTextViews) {
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
+            tv.letterSpacing = 0f
+            tv.setLineSpacing(lineExtra, 1.15f)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         SecurityVault.applyScreenProtection(this)
+        MessageNotifications.cancelForContact(this, contactNumber)
         ContextCompat.registerReceiver(
             this,
             liveReceiver,
@@ -164,9 +248,10 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun refreshSimSelector() {
-        if (SimManager.hasMultipleSims(this)) {
-            val sim = SimManager.getSelectedSmsSim(this)
-            tvSimSelector.text = "${sim?.shortLabel ?: "SIM 1"} ▾"
+        val sims = SimManager.getActiveSims(this)
+        if (sims.size > 1) {
+            val chosen = sims.firstOrNull { it.subId == activeChatSubId } ?: SimManager.getSelectedSmsSim(this)
+            tvSimSelector.text = "${chosen?.shortLabel ?: "SIM 1"} ▾"
             tvSimSelector.visibility = View.VISIBLE
         } else {
             tvSimSelector.visibility = View.GONE
@@ -179,7 +264,7 @@ class ChatActivity : AppCompatActivity() {
             Toast.makeText(this, "Type a message or attach a photo", Toast.LENGTH_SHORT).show()
             return
         }
-        val subId = SimManager.getSelectedSmsSubId(this)
+        val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
         SmartRouter.sendMessage(this, contactNumber, text, quotedText, selectedImageUri, null, subId)
         etInput.text.clear()
         quotedText = null
@@ -191,11 +276,12 @@ class ChatActivity : AppCompatActivity() {
 
     private fun renderMessages() {
         llContainer.removeAllViews()
+        messageTextViews.clear()
         val messages = MessageStore.getMessagesForContact(this, contactNumber)
 
         if (messages.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "Conversation with $contactName ($contactNumber).\nAll messages here stay tagged exclusively to this contact."
+                text = "Conversation with $contactName ($contactNumber).\nPinch in or out anytime to adjust text size."
                 setTextColor(Color.parseColor("#8A94A6"))
                 gravity = Gravity.CENTER
                 textSize = 13f
@@ -210,6 +296,14 @@ class ChatActivity : AppCompatActivity() {
             return
         }
 
+        val screenWidth = resources.displayMetrics.widthPixels
+        val incomingBubbleMaxWidth = (screenWidth * 0.86f).toInt()
+        val outgoingBubbleMaxWidth = (screenWidth * 0.78f).toInt()
+        val hPad = UiHelpers.dp(this, 16)
+        val vPad = UiHelpers.dp(this, 12)
+        val lineExtra = UiHelpers.dp(this, 3).toFloat()
+        val sims = SimManager.getActiveSims(this)
+
         val timeFmt = SimpleDateFormat("dd MMM  HH:mm", Locale.getDefault())
         for (msg in messages) {
             val outer = LinearLayout(this).apply {
@@ -219,29 +313,41 @@ class ChatActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    setMargins(0, 0, 0, UiHelpers.dp(this@ChatActivity, 10))
+                    setMargins(0, 0, 0, UiHelpers.dp(this@ChatActivity, 12))
                 }
             }
 
             val bubble = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 val bgColor = if (msg.isIncoming) Color.parseColor("#1A1F29") else Color.parseColor("#1546A6")
-                background = UiHelpers.makeRoundedDrawable(this@ChatActivity, bgColor, 16)
-                val hPad = UiHelpers.dp(this@ChatActivity, 14)
-                val vPad = UiHelpers.dp(this@ChatActivity, 10)
+                background = UiHelpers.makeRoundedDrawable(this@ChatActivity, bgColor, 18)
                 setPadding(hPad, vPad, hPad, vPad)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                )
+                ).apply {
+                    if (msg.isIncoming) {
+                        marginEnd = UiHelpers.dp(this@ChatActivity, 16)
+                    } else {
+                        marginStart = UiHelpers.dp(this@ChatActivity, 32)
+                    }
+                }
             }
+
+            val maxTextWidth = (if (msg.isIncoming) incomingBubbleMaxWidth else outgoingBubbleMaxWidth) - (hPad * 2)
 
             val tvBody = TextView(this).apply {
                 text = msg.body
                 setTextColor(Color.WHITE)
-                textSize = 15f
-                maxWidth = UiHelpers.dp(this@ChatActivity, 265)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
+                letterSpacing = 0f
+                setLineSpacing(lineExtra, 1.15f)
+                breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+                hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+                textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                maxWidth = maxTextWidth.coerceAtLeast(UiHelpers.dp(this@ChatActivity, 200))
             }
+            messageTextViews.add(tvBody)
             bubble.addView(tvBody)
 
             val metaRow = LinearLayout(this).apply {
@@ -251,13 +357,19 @@ class ChatActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = UiHelpers.dp(this@ChatActivity, 5)
+                    topMargin = UiHelpers.dp(this@ChatActivity, 6)
                     gravity = Gravity.END
                 }
             }
 
+            val simTag = if (sims.size > 1 && msg.subscriptionId > 0) {
+                sims.firstOrNull { it.subId == msg.subscriptionId }?.shortLabel?.let { "$it • " } ?: ""
+            } else {
+                ""
+            }
+
             val tvTime = TextView(this).apply {
-                text = timeFmt.format(Date(msg.timestamp))
+                text = "$simTag${timeFmt.format(Date(msg.timestamp))}"
                 setTextColor(Color.parseColor("#B0BEC5"))
                 textSize = 11f
             }
@@ -295,7 +407,7 @@ class ChatActivity : AppCompatActivity() {
 
             if (!msg.isIncoming && msg.status == MessageStatus.QUEUED_RETRY) {
                 val tvRetryHint = TextView(this).apply {
-                    text = "No network • Retrying every 5 mins"
+                    text = "No network • Retrying every 5 mins until sent"
                     setTextColor(Color.parseColor("#FFD54F"))
                     textSize = 11f
                     layoutParams = LinearLayout.LayoutParams(

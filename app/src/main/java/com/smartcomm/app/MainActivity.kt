@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.provider.CallLog
+import android.provider.Settings
 import android.provider.Telephony
 import android.text.Editable
 import android.text.TextWatcher
@@ -104,6 +105,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         SecurityVault.applyScreenProtection(this)
         setContentView(R.layout.activity_main)
+
+        MessageNotifications.ensureChannels(this)
 
         etSearch = findViewById(R.id.etSearch)
         btnQuickAction = findViewById(R.id.btnQuickAction)
@@ -652,11 +655,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (filtered.isEmpty()) {
-            addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a SmartComm chat.")
+            addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a SmartComm chat.\n(Hold any conversation to Delete, Mute, or set Vibrate Only)")
             return
         }
 
+        val tip = TextView(this).apply {
+            text = "Hold any conversation to Delete, Mute, or Vibrate Only"
+            setTextColor(Color.parseColor("#6E7A8A"))
+            textSize = 11f
+            setPadding(UiHelpers.dp(this@MainActivity, 4), 0, 0, UiHelpers.dp(this@MainActivity, 8))
+        }
+        llMainList.addView(tip)
+
         for (thread in filtered) {
+            val alertMode = MessageNotifications.getAlertMode(this, thread.displayNumber)
+            val badge = MessageNotifications.alertBadge(alertMode)
+
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -670,6 +684,10 @@ class MainActivity : AppCompatActivity() {
                     setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
                 }
                 setOnClickListener { openChat(thread.displayNumber, thread.displayName) }
+                setOnLongClickListener {
+                    showConversationOptionsDialog(thread)
+                    true
+                }
             }
 
             val avatar = TextView(this).apply {
@@ -698,7 +716,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val tvName = TextView(this).apply {
-                text = thread.displayName
+                text = "${thread.displayName}$badge"
                 setTextColor(Color.WHITE)
                 textSize = 15f
                 isSingleLine = true
@@ -752,6 +770,51 @@ class MainActivity : AppCompatActivity() {
             row.addView(mid)
             llMainList.addView(row)
         }
+    }
+
+    private fun showConversationOptionsDialog(thread: ContactThread) {
+        val currentMode = MessageNotifications.getAlertMode(this, thread.displayNumber)
+        val options = arrayOf(
+            "Delete Conversation",
+            if (currentMode == MessageNotifications.ALERT_MUTE) "Mute Conversation ✓" else "Mute Conversation",
+            if (currentMode == MessageNotifications.ALERT_VIBRATE) "Vibrate Only ✓" else "Vibrate Only",
+            if (currentMode == MessageNotifications.ALERT_NORMAL) "Normal Alerts (Sound + Pop-up) ✓" else "Normal Alerts (Sound + Pop-up)"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle(thread.displayName)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("Delete Conversation?")
+                            .setMessage("Permanently delete all messages with ${thread.displayName}?")
+                            .setPositiveButton("Delete") { _, _ ->
+                                MessageStore.deleteConversation(this, thread.displayNumber)
+                                Toast.makeText(this, "Conversation deleted", Toast.LENGTH_SHORT).show()
+                                renderMessagesTab()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    1 -> {
+                        MessageNotifications.setAlertMode(this, thread.displayNumber, MessageNotifications.ALERT_MUTE)
+                        Toast.makeText(this, "${thread.displayName} muted", Toast.LENGTH_SHORT).show()
+                        renderMessagesTab()
+                    }
+                    2 -> {
+                        MessageNotifications.setAlertMode(this, thread.displayNumber, MessageNotifications.ALERT_VIBRATE)
+                        Toast.makeText(this, "${thread.displayName} set to Vibrate Only", Toast.LENGTH_SHORT).show()
+                        renderMessagesTab()
+                    }
+                    3 -> {
+                        MessageNotifications.setAlertMode(this, thread.displayNumber, MessageNotifications.ALERT_NORMAL)
+                        Toast.makeText(this, "${thread.displayName} alerts restored to Normal", Toast.LENGTH_SHORT).show()
+                        renderMessagesTab()
+                    }
+                }
+            }
+            .show()
     }
 
     private fun renderGroupsTab() {
@@ -824,9 +887,9 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             background = UiHelpers.makeRoundedDrawable(
                 this@MainActivity,
-                Color.parseColor("#102235"),
+                Color.parseColor("#0F294A"),
                 16,
-                Color.parseColor("#1D6BFF")
+                Color.parseColor("#D4AF37")
             )
             val pad = UiHelpers.dp(this@MainActivity, 16)
             setPadding(pad, pad, pad, pad)
@@ -839,8 +902,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvShieldTitle = TextView(this).apply {
-            text = "SmartComm Shield v${ForceUpdater.CURRENT_VERSION}"
-            setTextColor(Color.WHITE)
+            text = "SmartComm Shield v${ForceUpdater.CURRENT_VERSION}  •  IGL"
+            setTextColor(Color.parseColor("#D4AF37"))
             textSize = 17f
         }
         val tvShieldDetails = TextView(this).apply {
@@ -849,7 +912,7 @@ class MainActivity : AppCompatActivity() {
                 "• Strict HTTPS / Anti-MITM Proxy Block: ACTIVE\n" +
                 "• Caller ID API: ${if (apiConfigured) "CONFIGURED" else "NOT SET"}\n" +
                 "• Contact Sync Gmail: ${if (linkedGmail.isNotBlank()) linkedGmail else "NOT LINKED"}"
-            setTextColor(Color.parseColor("#B3E5FC"))
+            setTextColor(Color.parseColor("#E3F2FD"))
             textSize = 12f
             setPadding(0, UiHelpers.dp(this@MainActivity, 8), 0, 0)
         }
@@ -861,9 +924,15 @@ class MainActivity : AppCompatActivity() {
             createDarkButton(
                 if (linkedGmail.isNotBlank()) "Gmail Sync: $linkedGmail (Tap to Change)"
                 else "Sign In / Link Gmail for Online Contacts",
-                if (linkedGmail.isNotBlank()) "#1B5E20" else "#1D6BFF"
+                if (linkedGmail.isNotBlank()) "#0F9D58" else "#1D6BFF"
             ) {
                 launchGmailAccountPicker()
+            }
+        )
+
+        llMainList.addView(
+            createDarkButton("Notification Pop-ups & Floating Edge Bubbles", "#1E2530") {
+                openNotificationSettings()
             }
         )
 
@@ -911,6 +980,27 @@ class MainActivity : AppCompatActivity() {
         llMainList.addView(createDarkButton("Check for Verified GitHub Update", "#1E2530") {
             ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
         })
+
+        val tvBrandFooter = TextView(this).apply {
+            text = "IGL  •  Imperial Goodlife Limited"
+            setTextColor(Color.parseColor("#D4AF37"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(0, UiHelpers.dp(this@MainActivity, 14), 0, UiHelpers.dp(this@MainActivity, 10))
+        }
+        llMainList.addView(tvBrandFooter)
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+            startActivity(intent)
+            Toast.makeText(this, "Enable Bubbles -> All conversations can bubble", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Open Android Settings > Apps > SmartComm > Notifications", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun createDarkButton(label: String, hexColor: String, onClick: () -> Unit): TextView {
@@ -972,7 +1062,7 @@ class MainActivity : AppCompatActivity() {
             "Check for Verified Update"
         )
         AlertDialog.Builder(this)
-            .setTitle("SmartComm Actions")
+            .setTitle("SmartComm by IGL")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> DialpadSheet.show(this) { refreshCurrentTab() }
