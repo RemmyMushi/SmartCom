@@ -59,7 +59,7 @@ object MessageStore {
 
     @Synchronized
     fun saveAllMessages(context: Context, list: List<ChatMessage>) {
-        val encrypted = SecurityVault.encrypt(gson.toJson(list))
+        val encrypted = SecurityVault.encryptStrict(gson.toJson(list)) ?: return
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString("messages", encrypted).apply()
     }
@@ -196,7 +196,7 @@ object MessageStore {
 
     @Synchronized
     fun saveGroups(context: Context, groups: List<SmsGroup>) {
-        val encrypted = SecurityVault.encrypt(gson.toJson(groups))
+        val encrypted = SecurityVault.encryptStrict(gson.toJson(groups)) ?: return
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString("groups", encrypted).apply()
     }
@@ -215,12 +215,15 @@ object MessageStore {
         }
     }
 
-    fun saveCallerApi(context: Context, url: String, key: String) {
+    fun saveCallerApi(context: Context, url: String, key: String): Boolean {
+        val encUrl = SecurityVault.encryptStrict(url.trim()) ?: return false
+        val encKey = SecurityVault.encryptStrict(key.trim()) ?: return false
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString("caller_url", SecurityVault.encrypt(url.trim()))
-            .putString("caller_key", SecurityVault.encrypt(key.trim()))
+            .putString("caller_url", encUrl)
+            .putString("caller_key", encKey)
             .apply()
+        return true
     }
 
     fun getCallerApiUrl(context: Context): String {
@@ -254,11 +257,12 @@ object SmartRouter {
             SimManager.getSelectedSmsSubId(context)
         }
 
-        val formattedBody = if (!quotedText.isNullOrBlank()) {
+        val rawFormatted = if (!quotedText.isNullOrBlank()) {
             "Re: \"${quotedText.take(60)}\"\n$text"
         } else {
             text
         }
+
         val msgId = existingMsgId ?: UUID.randomUUID().toString()
         val timestamp = if (existingMsgId != null) {
             MessageStore.getMessages(context).firstOrNull { it.id == existingMsgId }?.timestamp
@@ -271,7 +275,7 @@ object SmartRouter {
             val mmsIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "image/*"
                 putExtra("address", recipient)
-                putExtra("sms_body", formattedBody)
+                putExtra("sms_body", rawFormatted)
                 putExtra(Intent.EXTRA_STREAM, imageUri)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -282,7 +286,7 @@ object SmartRouter {
                 context,
                 ChatMessage(
                     sender = recipient,
-                    body = "[MMS Photo] $formattedBody",
+                    body = "[MMS Photo] $rawFormatted",
                     isIncoming = false,
                     timestamp = timestamp,
                     hasMedia = true,
@@ -296,6 +300,25 @@ object SmartRouter {
             return
         }
 
+        // SmartComm-to-SmartComm E2EE: encrypt outgoing SMS when enabled (fail-closed, never double-encrypt)
+        val bodyToSend = if (!SmsCrypto.isEncryptedPayload(rawFormatted) &&
+            SmsCrypto.isE2eeEnabled(context, recipient)
+        ) {
+            val passphrase = SmsCrypto.getPassphrase(context, recipient)
+            val encryptedPayload = if (!passphrase.isNullOrBlank()) {
+                SmsCrypto.encryptForSms(rawFormatted, passphrase)
+            } else {
+                null
+            }
+            if (encryptedPayload == null) {
+                Toast.makeText(context, "E2EE encryption failed — message blocked (not sent in plaintext)", Toast.LENGTH_LONG).show()
+                return
+            }
+            encryptedPayload
+        } else {
+            rawFormatted
+        }
+
         val airplaneOn = Settings.Global.getInt(
             context.contentResolver,
             Settings.Global.AIRPLANE_MODE_ON,
@@ -307,7 +330,7 @@ object SmartRouter {
                 context,
                 ChatMessage(
                     sender = recipient,
-                    body = formattedBody,
+                    body = bodyToSend,
                     isIncoming = false,
                     timestamp = timestamp,
                     hasMedia = false,
@@ -326,7 +349,7 @@ object SmartRouter {
             context,
             ChatMessage(
                 sender = recipient,
-                body = formattedBody,
+                body = bodyToSend,
                 isIncoming = false,
                 timestamp = timestamp,
                 hasMedia = false,
@@ -340,7 +363,7 @@ object SmartRouter {
 
         try {
             val smsManager = SimManager.getSmsManagerForSubId(context, effectiveSubId)
-            val parts = smsManager.divideMessage(formattedBody)
+            val parts = smsManager.divideMessage(bodyToSend)
             val sentIntents = ArrayList<PendingIntent>()
             val deliveryIntents = ArrayList<PendingIntent>()
 
@@ -460,7 +483,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.3.0"
+    const val CURRENT_VERSION = "2.3.1"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {
@@ -494,12 +517,19 @@ object ForceUpdater {
                     if (name.endsWith(".sha256")) shaUrl = dlUrl
                 }
                 if (!isAllowedUpdateUrl(apkUrl)) return@Thread
+                if (!isAllowedUpdateUrl(shaUrl)) {
+                    showBlockedDialog(
+                        activity,
+                        "Release v$latestTag is missing its mandatory SHA-256 integrity file and was blocked for security."
+                    )
+                    return@Thread
+                }
 
                 activity.runOnUiThread {
                     if (!activity.isFinishing) {
                         AlertDialog.Builder(activity)
                             .setTitle("Mandatory Security Update (v$latestTag)")
-                            .setMessage("A verified update for SmartComm is ready. Tap Update Now to download, verify its cryptographic signature, and install.")
+                            .setMessage("A verified update for SmartComm is ready. Tap Update Now to verify its SHA-256 hash and release signature before installing.")
                             .setCancelable(false)
                             .setPositiveButton("Update Now") { _, _ ->
                                 downloadVerifyAndInstall(activity, apkUrl, shaUrl)
@@ -522,18 +552,21 @@ object ForceUpdater {
         Thread {
             val outFile = File(activity.externalCacheDir, "smartcomm-update.apk")
             try {
+                if (!isAllowedUpdateUrl(shaUrl)) {
+                    showBlockedDialog(activity, "Mandatory SHA-256 verification URL missing or invalid. Update blocked.")
+                    return@Thread
+                }
+
                 URL(apkUrl).openStream().use { input ->
                     outFile.outputStream().use { output -> input.copyTo(output) }
                 }
 
-                if (shaUrl.isNotBlank() && isAllowedUpdateUrl(shaUrl)) {
-                    val expectedHash = URL(shaUrl).readText().trim().split(Regex("\\s+")).firstOrNull() ?: ""
-                    val actualHash = SecurityVault.sha256File(outFile)
-                    if (expectedHash.isNotBlank() && !expectedHash.equals(actualHash, ignoreCase = true)) {
-                        outFile.delete()
-                        showBlockedDialog(activity, "SHA-256 integrity mismatch. The file may have been altered in transit and was deleted.")
-                        return@Thread
-                    }
+                val expectedHash = URL(shaUrl).readText().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                val actualHash = SecurityVault.sha256File(outFile)
+                if (expectedHash.length != 64 || !expectedHash.equals(actualHash, ignoreCase = true)) {
+                    outFile.delete()
+                    showBlockedDialog(activity, "Mandatory SHA-256 integrity verification failed. The downloaded APK was deleted.")
+                    return@Thread
                 }
 
                 if (!SecurityVault.verifyApkSignatureMatchesCurrent(activity, outFile)) {

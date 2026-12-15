@@ -66,6 +66,20 @@
         </LinearLayout>
 
         <TextView
+            android:id="@+id/btnChatE2ee"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:background="#1E2530"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="E2EE"
+            android:textColor="#C5CEDB"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/btnChatCall"
             android:layout_width="wrap_content"
             android:layout_height="36dp"

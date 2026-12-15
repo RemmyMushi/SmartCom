@@ -124,6 +124,15 @@ object MessageNotifications {
         val notifId = notificationIdFor(sender)
         val shortcutId = "smartcomm_chat_$key"
 
+        val appLocked = SecurityVault.isAppLockEnabled(context)
+        val resolvedLatest = SmsCrypto.resolveForDisplay(context, sender, body)
+        val visibleBody = when {
+            appLocked -> "New protected message — unlock SmartComm to read"
+            resolvedLatest.isEncrypted && resolvedLatest.decryptedOk -> "🔒 ${resolvedLatest.displayText}"
+            resolvedLatest.isEncrypted -> "🔒 Encrypted SmartComm message"
+            else -> resolvedLatest.displayText
+        }
+
         val avatarBitmap = createAvatarBitmap(displayName)
         val avatarIcon = IconCompat.createWithAdaptiveBitmap(avatarBitmap)
 
@@ -190,41 +199,20 @@ object MessageNotifications {
             .setSuppressNotification(false)
             .build()
 
-        val replyLabel = if (!simLabel.isNullOrBlank()) "Reply via $simLabel" else "Reply"
-        val remoteInput = RemoteInput.Builder(NotificationReplyReceiver.KEY_TEXT_REPLY)
-            .setLabel(replyLabel)
-            .build()
-
-        val replyIntent = Intent(context, NotificationReplyReceiver::class.java).apply {
-            action = NotificationReplyReceiver.ACTION_QUICK_REPLY
-            putExtra(NotificationReplyReceiver.EXTRA_SENDER, sender)
-            putExtra(NotificationReplyReceiver.EXTRA_SUB_ID, subId)
-            putExtra(NotificationReplyReceiver.EXTRA_NOTIF_ID, notifId)
-        }
-        val replyPendingIntent = PendingIntent.getBroadcast(
-            context,
-            notifId + 202,
-            replyIntent,
-            mutableFlags
-        )
-        val replyAction = NotificationCompat.Action.Builder(
-            android.R.drawable.ic_menu_send,
-            replyLabel,
-            replyPendingIntent
-        )
-            .addRemoteInput(remoteInput)
-            .setAllowGeneratedReplies(true)
-            .setShowsUserInterface(false)
-            .build()
-
         val style = NotificationCompat.MessagingStyle(mePerson)
-        val recent = MessageStore.getMessagesForContact(context, sender).takeLast(4)
-        if (recent.isEmpty()) {
-            style.addMessage(body, System.currentTimeMillis(), senderPerson)
+        if (appLocked) {
+            style.addMessage(visibleBody, System.currentTimeMillis(), senderPerson)
         } else {
-            for (m in recent) {
-                val who = if (m.isIncoming) senderPerson else null
-                style.addMessage(m.body, m.timestamp, who)
+            val recent = MessageStore.getMessagesForContact(context, sender).takeLast(4)
+            if (recent.isEmpty()) {
+                style.addMessage(visibleBody, System.currentTimeMillis(), senderPerson)
+            } else {
+                for (m in recent) {
+                    val who = if (m.isIncoming) senderPerson else null
+                    val dec = SmsCrypto.resolveForDisplay(context, sender, m.body)
+                    val textLine = if (dec.isEncrypted && dec.decryptedOk) "🔒 ${dec.displayText}" else dec.displayText
+                    style.addMessage(textLine, m.timestamp, who)
+                }
             }
         }
 
@@ -235,7 +223,7 @@ object MessageNotifications {
             .setSmallIcon(android.R.drawable.sym_action_chat)
             .setLargeIcon(avatarBitmap)
             .setContentTitle(displayName)
-            .setContentText(body)
+            .setContentText(visibleBody)
             .setSubText(subText)
             .setStyle(style)
             .setShortcutId(shortcutId)
@@ -243,9 +231,39 @@ object MessageNotifications {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openPendingIntent)
-            .addAction(replyAction)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+
+        // Allow inline same-SIM reply when App Lock is off so locked devices never leak replies
+        if (!appLocked) {
+            val replyLabel = if (!simLabel.isNullOrBlank()) "Reply via $simLabel" else "Reply"
+            val remoteInput = RemoteInput.Builder(NotificationReplyReceiver.KEY_TEXT_REPLY)
+                .setLabel(replyLabel)
+                .build()
+
+            val replyIntent = Intent(context, NotificationReplyReceiver::class.java).apply {
+                action = NotificationReplyReceiver.ACTION_QUICK_REPLY
+                putExtra(NotificationReplyReceiver.EXTRA_SENDER, sender)
+                putExtra(NotificationReplyReceiver.EXTRA_SUB_ID, subId)
+                putExtra(NotificationReplyReceiver.EXTRA_NOTIF_ID, notifId)
+            }
+            val replyPendingIntent = PendingIntent.getBroadcast(
+                context,
+                notifId + 202,
+                replyIntent,
+                mutableFlags
+            )
+            val replyAction = NotificationCompat.Action.Builder(
+                android.R.drawable.ic_menu_send,
+                replyLabel,
+                replyPendingIntent
+            )
+                .addRemoteInput(remoteInput)
+                .setAllowGeneratedReplies(true)
+                .setShowsUserInterface(false)
+                .build()
+            builder.addAction(replyAction)
+        }
 
         if (alertMode == ALERT_VIBRATE) {
             builder.setSilent(false)

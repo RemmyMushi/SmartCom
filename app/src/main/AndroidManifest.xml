@@ -20,7 +20,10 @@
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
+        android:name=".SmartCommApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@drawable/ic_smartcomm_logo"
         android:label="SmartComm"
         android:networkSecurityConfig="@xml/network_security_config"

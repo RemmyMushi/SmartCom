@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.text.Layout
 import android.util.TypedValue
 import android.view.Gravity
@@ -61,6 +62,7 @@ class ChatActivity : AppCompatActivity() {
     private lateinit var tvAvatar: TextView
     private lateinit var tvChatName: TextView
     private lateinit var tvChatNumber: TextView
+    private lateinit var btnChatE2ee: TextView
 
     private val imagePicker = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -74,6 +76,7 @@ class ChatActivity : AppCompatActivity() {
 
     private val liveReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (SecurityVault.isSessionLocked(this@ChatActivity)) return
             val latestIncomingSub = MessageStore.getLastIncomingSubIdForContact(this@ChatActivity, contactNumber)
             if (latestIncomingSub > 0 && activeChatSubId <= 0) {
                 activeChatSubId = latestIncomingSub
@@ -101,6 +104,7 @@ class ChatActivity : AppCompatActivity() {
         tvAvatar = findViewById(R.id.tvChatAvatar)
         tvChatName = findViewById(R.id.tvChatName)
         tvChatNumber = findViewById(R.id.tvChatNumber)
+        btnChatE2ee = findViewById(R.id.btnChatE2ee)
 
         scaleDetector = ScaleGestureDetector(
             this,
@@ -132,6 +136,8 @@ class ChatActivity : AppCompatActivity() {
         }
         tvAvatar.setOnClickListener(openProfile)
         findViewById<LinearLayout>(R.id.llChatContactInfo).setOnClickListener(openProfile)
+
+        btnChatE2ee.setOnClickListener { showE2eeSetupDialog() }
 
         val btnCall = findViewById<TextView>(R.id.btnChatCall)
         btnCall.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 18)
@@ -171,6 +177,9 @@ class ChatActivity : AppCompatActivity() {
         }
 
         bindIntent(intent)
+        if (SecurityVault.isSessionLocked(this)) {
+            findViewById<View>(android.R.id.content).visibility = View.INVISIBLE
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -202,10 +211,6 @@ class ChatActivity : AppCompatActivity() {
         tvAvatar.background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(contactName))
         tvChatName.text = contactName
         tvChatNumber.text = contactNumber
-
-        MessageNotifications.cancelForContact(this, contactNumber)
-        refreshSimSelector()
-        renderMessages()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -228,15 +233,18 @@ class ChatActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         SecurityVault.applyScreenProtection(this)
-        MessageNotifications.cancelForContact(this, contactNumber)
         ContextCompat.registerReceiver(
             this,
             liveReceiver,
             IntentFilter("com.smartcomm.app.NEW_MESSAGE"),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        refreshSimSelector()
-        renderMessages()
+        SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+            MessageNotifications.cancelForContact(this, contactNumber)
+            refreshSimSelector()
+            refreshE2eeButton()
+            renderMessages()
+        }
     }
 
     override fun onPause() {
@@ -245,6 +253,95 @@ class ChatActivity : AppCompatActivity() {
             unregisterReceiver(liveReceiver)
         } catch (_: Exception) {
         }
+    }
+
+    private fun refreshE2eeButton() {
+        val active = SmsCrypto.isE2eeEnabled(this, contactNumber)
+        if (active) {
+            btnChatE2ee.text = "🔒 ON"
+            btnChatE2ee.setTextColor(Color.WHITE)
+            btnChatE2ee.background = UiHelpers.makeRoundedDrawable(
+                this,
+                Color.parseColor("#0F9D58"),
+                18,
+                Color.parseColor("#D4AF37")
+            )
+            etInput.hint = "🔒 Encrypted SmartComm SMS..."
+        } else {
+            btnChatE2ee.text = "E2EE"
+            btnChatE2ee.setTextColor(Color.parseColor("#C5CEDB"))
+            btnChatE2ee.background = UiHelpers.makeRoundedDrawable(
+                this,
+                Color.parseColor("#1E2530"),
+                18,
+                Color.parseColor("#2E3A4D")
+            )
+            etInput.hint = "Message (auto SMS / photo MMS)"
+        }
+    }
+
+    private fun showE2eeSetupDialog() {
+        val hasPass = !SmsCrypto.getPassphrase(this, contactNumber).isNullOrBlank()
+        val isEnabled = SmsCrypto.isE2eeEnabled(this, contactNumber)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(44, 24, 44, 12)
+        }
+
+        val tvInfo = TextView(this).apply {
+            text = "SmartComm-to-SmartComm Encrypted SMS (AES-256-GCM).\n" +
+                "Both you and $contactName must set the exact same shared passphrase. Carriers and interceptors only see scrambled SC1: ciphertext."
+            setTextColor(Color.parseColor("#B0BEC5"))
+            textSize = 12f
+            setPadding(0, 0, 0, 16)
+        }
+
+        val etPass = EditText(this).apply {
+            hint = if (hasPass) "Enter new passphrase to replace existing" else "Shared passphrase (min 4 chars)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+
+        layout.addView(tvInfo)
+        layout.addView(etPass)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (isEnabled) "🔒 E2EE Active for $contactName" else "Enable Encrypted SMS (E2EE)")
+            .setView(layout)
+            .setPositiveButton(if (hasPass && !isEnabled) "Save & Enable" else "Save Passphrase") { _, _ ->
+                val entered = etPass.text.toString().trim()
+                if (entered.isBlank() && hasPass) {
+                    SmsCrypto.setE2eeEnabled(this, contactNumber, true)
+                    Toast.makeText(this, "Encrypted SMS turned ON", Toast.LENGTH_SHORT).show()
+                } else if (entered.length < 4) {
+                    Toast.makeText(this, "Use at least 4 characters for the shared passphrase", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                } else if (SmsCrypto.setPassphrase(this, contactNumber, entered)) {
+                    Toast.makeText(this, "Shared E2EE key saved & enabled", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Keystore encryption error — passphrase not saved", Toast.LENGTH_LONG).show()
+                }
+                refreshE2eeButton()
+                renderMessages()
+            }
+            .setNegativeButton("Cancel", null)
+
+        if (isEnabled) {
+            builder.setNeutralButton("Pause E2EE") { _, _ ->
+                SmsCrypto.setE2eeEnabled(this, contactNumber, false)
+                Toast.makeText(this, "Paused E2EE (passphrase kept for reading old encrypted texts)", Toast.LENGTH_LONG).show()
+                refreshE2eeButton()
+            }
+        } else if (hasPass) {
+            builder.setNeutralButton("Remove Key") { _, _ ->
+                SmsCrypto.clearE2ee(this, contactNumber)
+                Toast.makeText(this, "E2EE key removed for $contactName", Toast.LENGTH_SHORT).show()
+                refreshE2eeButton()
+                renderMessages()
+            }
+        }
+
+        builder.show()
     }
 
     private fun refreshSimSelector() {
@@ -281,7 +378,7 @@ class ChatActivity : AppCompatActivity() {
 
         if (messages.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "Conversation with $contactName ($contactNumber).\nPinch in or out anytime to adjust text size."
+                text = "Conversation with $contactName ($contactNumber).\nPinch in or out to resize text • Tap E2EE above for AES-256 encrypted SMS."
                 setTextColor(Color.parseColor("#8A94A6"))
                 gravity = Gravity.CENTER
                 textSize = 13f
@@ -306,6 +403,8 @@ class ChatActivity : AppCompatActivity() {
 
         val timeFmt = SimpleDateFormat("dd MMM  HH:mm", Locale.getDefault())
         for (msg in messages) {
+            val display = SmsCrypto.resolveForDisplay(this, contactNumber, msg.body)
+
             val outer = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = if (msg.isIncoming) Gravity.START else Gravity.END
@@ -319,8 +418,14 @@ class ChatActivity : AppCompatActivity() {
 
             val bubble = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                val bgColor = if (msg.isIncoming) Color.parseColor("#1A1F29") else Color.parseColor("#1546A6")
-                background = UiHelpers.makeRoundedDrawable(this@ChatActivity, bgColor, 18)
+                val bgColor = when {
+                    display.isEncrypted && display.decryptedOk && !msg.isIncoming -> Color.parseColor("#0D4A36")
+                    display.isEncrypted && display.decryptedOk && msg.isIncoming -> Color.parseColor("#132A24")
+                    msg.isIncoming -> Color.parseColor("#1A1F29")
+                    else -> Color.parseColor("#1546A6")
+                }
+                val stroke = if (display.isEncrypted) Color.parseColor("#0F9D58") else null
+                background = UiHelpers.makeRoundedDrawable(this@ChatActivity, bgColor, 18, stroke)
                 setPadding(hPad, vPad, hPad, vPad)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -337,8 +442,8 @@ class ChatActivity : AppCompatActivity() {
             val maxTextWidth = (if (msg.isIncoming) incomingBubbleMaxWidth else outgoingBubbleMaxWidth) - (hPad * 2)
 
             val tvBody = TextView(this).apply {
-                text = msg.body
-                setTextColor(Color.WHITE)
+                text = display.displayText
+                setTextColor(if (display.isEncrypted && !display.decryptedOk) Color.parseColor("#FFD54F") else Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
                 letterSpacing = 0f
                 setLineSpacing(lineExtra, 1.15f)
@@ -362,6 +467,7 @@ class ChatActivity : AppCompatActivity() {
                 }
             }
 
+            val e2eeTag = if (display.isEncrypted) "🔒 E2EE • " else ""
             val simTag = if (sims.size > 1 && msg.subscriptionId > 0) {
                 sims.firstOrNull { it.subId == msg.subscriptionId }?.shortLabel?.let { "$it • " } ?: ""
             } else {
@@ -369,8 +475,8 @@ class ChatActivity : AppCompatActivity() {
             }
 
             val tvTime = TextView(this).apply {
-                text = "$simTag${timeFmt.format(Date(msg.timestamp))}"
-                setTextColor(Color.parseColor("#B0BEC5"))
+                text = "$e2eeTag$simTag${timeFmt.format(Date(msg.timestamp))}"
+                setTextColor(if (display.isEncrypted) Color.parseColor("#A5D6A7") else Color.parseColor("#B0BEC5"))
                 textSize = 11f
             }
             metaRow.addView(tvTime)
@@ -420,7 +526,7 @@ class ChatActivity : AppCompatActivity() {
                 bubble.addView(tvRetryHint)
             }
 
-            bubble.setOnClickListener { showMessageActions(msg) }
+            bubble.setOnClickListener { showMessageActions(msg, display) }
             outer.addView(bubble)
             llContainer.addView(outer)
         }
@@ -428,17 +534,25 @@ class ChatActivity : AppCompatActivity() {
         svMessages.post { svMessages.fullScroll(View.FOCUS_DOWN) }
     }
 
-    private fun showMessageActions(msg: ChatMessage) {
+    private fun showMessageActions(msg: ChatMessage, display: SmsDisplayResult) {
         val options = mutableListOf("Quote & Reply", "Copy Message")
+        if (display.isEncrypted && !display.decryptedOk) {
+            options.add(0, "Enter Shared E2EE Passphrase")
+        }
         if (!msg.isIncoming && msg.status == MessageStatus.QUEUED_RETRY) {
             options.add(0, "Retry Sending Now")
         }
-        val title = if (msg.isIncoming) "Received Message" else "Status: ${UiHelpers.statusLabel(msg.status)}"
+        val title = if (msg.isIncoming) {
+            if (display.isEncrypted) "🔒 Encrypted Message" else "Received Message"
+        } else {
+            "Status: ${UiHelpers.statusLabel(msg.status)}"
+        }
 
         AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
+                    "Enter Shared E2EE Passphrase" -> showE2eeSetupDialog()
                     "Retry Sending Now" -> {
                         SmartRouter.sendMessage(
                             this,
@@ -452,13 +566,13 @@ class ChatActivity : AppCompatActivity() {
                         Toast.makeText(this, "Retrying message...", Toast.LENGTH_SHORT).show()
                     }
                     "Quote & Reply" -> {
-                        quotedText = msg.body
-                        tvQuotedPreview.text = "Quoting: \"${msg.body.take(55)}\" (Tap to cancel)"
+                        quotedText = display.displayText
+                        tvQuotedPreview.text = "Quoting: \"${display.displayText.take(55)}\" (Tap to cancel)"
                         tvQuotedPreview.visibility = View.VISIBLE
                     }
                     "Copy Message" -> {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("SmartComm Message", msg.body))
+                        cm.setPrimaryClip(ClipData.newPlainText("SmartComm Message", display.displayText))
                         Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
                     }
                 }

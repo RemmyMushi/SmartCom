@@ -1,12 +1,17 @@
 package com.smartcomm.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Debug
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.view.View
 import android.view.WindowManager
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -20,10 +25,27 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class IntegrityReport(
+    val isClean: Boolean,
+    val issues: List<String>,
+    val certFingerprintShort: String
+)
+
 object SecurityVault {
     private const val KEY_ALIAS = "SmartCommVaultKeyV2"
     private const val PREFS_SEC = "smartcomm_security_prefs"
+    private const val KEY_PINNED_CERT = "pinned_cert_sha256"
     private const val ENC_PREFIX = "ENC1:"
+    private const val RELOCK_TIMEOUT_MS = 10_000L
+
+    @Volatile
+    private var sessionUnlocked = false
+
+    @Volatile
+    private var backgroundedAtMs = 0L
+
+    @Volatile
+    private var authInProgress = false
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -42,7 +64,8 @@ object SecurityVault {
         return generator.generateKey()
     }
 
-    fun encrypt(plainText: String): String {
+    // Fail-closed: returns null on keystore error and NEVER falls back to plaintext
+    fun encryptStrict(plainText: String): String? {
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
@@ -53,14 +76,19 @@ object SecurityVault {
             System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
             ENC_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (_: Exception) {
-            plainText
+            null
         }
     }
 
+    // Fail-closed wrapper for callers expecting a String (never returns plaintext)
+    fun encrypt(plainText: String): String = encryptStrict(plainText) ?: ""
+
     fun decrypt(stored: String): String {
+        if (stored.isBlank()) return ""
         if (!stored.startsWith(ENC_PREFIX)) return stored
         return try {
             val combined = Base64.decode(stored.removePrefix(ENC_PREFIX), Base64.NO_WRAP)
+            if (combined.size <= 12) return ""
             val iv = combined.copyOfRange(0, 12)
             val cipherBytes = combined.copyOfRange(12, combined.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -71,6 +99,72 @@ object SecurityVault {
         }
     }
 
+    fun onAppMovedToBackground() {
+        backgroundedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    fun onAppReturnedToForeground() {
+        if (backgroundedAtMs > 0L && (SystemClock.elapsedRealtime() - backgroundedAtMs) >= RELOCK_TIMEOUT_MS) {
+            sessionUnlocked = false
+        }
+        backgroundedAtMs = 0L
+    }
+
+    fun lockNow() {
+        sessionUnlocked = false
+        backgroundedAtMs = 0L
+    }
+
+    fun markSessionUnlocked() {
+        sessionUnlocked = true
+        backgroundedAtMs = 0L
+    }
+
+    fun isSessionLocked(context: Context): Boolean =
+        isAppLockEnabled(context) && !sessionUnlocked
+
+    fun enforceLockIfNeeded(
+        activity: FragmentActivity,
+        contentView: View?,
+        onUnlocked: () -> Unit
+    ) {
+        if (!isSessionLocked(activity)) {
+            contentView?.visibility = View.VISIBLE
+            onUnlocked()
+            return
+        }
+
+        contentView?.visibility = View.INVISIBLE
+        if (authInProgress) return
+        authInProgress = true
+
+        promptBiometricUnlock(
+            activity = activity,
+            onSuccess = {
+                authInProgress = false
+                markSessionUnlocked()
+                contentView?.visibility = View.VISIBLE
+                onUnlocked()
+            },
+            onFailure = {
+                authInProgress = false
+                if (!activity.isFinishing) {
+                    AlertDialog.Builder(activity)
+                        .setTitle("SmartComm Locked")
+                        .setMessage("Verify your fingerprint or phone PIN to access SmartComm.")
+                        .setCancelable(false)
+                        .setPositiveButton("Unlock") { _, _ ->
+                            enforceLockIfNeeded(activity, contentView, onUnlocked)
+                        }
+                        .setNegativeButton("Close") { _, _ ->
+                            activity.finish()
+                        }
+                        .show()
+                }
+            }
+        )
+    }
+
     fun isAppLockEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
             .getBoolean("app_lock_enabled", false)
@@ -78,6 +172,9 @@ object SecurityVault {
     fun setAppLockEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
             .edit().putBoolean("app_lock_enabled", enabled).apply()
+        if (enabled) {
+            markSessionUnlocked()
+        }
     }
 
     fun isAntiScreenshotEnabled(context: Context): Boolean =
@@ -122,7 +219,7 @@ object SecurityVault {
 
         val builder = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Unlock SmartComm")
-            .setSubtitle("Verify your fingerprint or phone PIN to view messages")
+            .setSubtitle("Verify your fingerprint or phone PIN to continue")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.setAllowedAuthenticators(
@@ -138,6 +235,127 @@ object SecurityVault {
             prompt.authenticate(builder.build())
         } catch (_: Exception) {
             onSuccess()
+        }
+    }
+
+    fun runIntegrityCheck(context: Context): IntegrityReport {
+        val issues = mutableListOf<String>()
+
+        if (isDeviceRooted(context)) {
+            issues.add("Root / Superuser environment detected")
+        }
+        if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
+            issues.add("Active debugger attached to SmartComm")
+        }
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            issues.add("App build is marked debuggable (possible tampered repackage)")
+        }
+        if (isHookFrameworkDetected()) {
+            issues.add("Runtime hooking framework (Frida / Xposed / LSPosed) detected")
+        }
+        if (context.packageName != "com.smartcomm.app") {
+            issues.add("Package name altered (${context.packageName})")
+        }
+
+        val currentCert = getInstalledCertSha256(context)
+        if (currentCert.isNullOrBlank()) {
+            issues.add("Unable to verify APK signing certificate")
+        } else {
+            val prefs = context.getSharedPreferences(PREFS_SEC, Context.MODE_PRIVATE)
+            val storedRaw = prefs.getString(KEY_PINNED_CERT, null)
+            if (storedRaw.isNullOrBlank()) {
+                encryptStrict(currentCert)?.let { enc ->
+                    prefs.edit().putString(KEY_PINNED_CERT, enc).apply()
+                }
+            } else {
+                val pinned = decrypt(storedRaw)
+                if (pinned.isNotBlank() && !pinned.equals(currentCert, ignoreCase = true)) {
+                    issues.add("APK signing certificate changed since installation")
+                }
+            }
+        }
+
+        val shortFp = if (!currentCert.isNullOrBlank() && currentCert.length >= 16) {
+            "${currentCert.take(8)}...${currentCert.takeLast(8)}".uppercase()
+        } else {
+            "UNVERIFIED"
+        }
+
+        return IntegrityReport(
+            isClean = issues.isEmpty(),
+            issues = issues,
+            certFingerprintShort = shortFp
+        )
+    }
+
+    private fun isDeviceRooted(context: Context): Boolean {
+        val tags = Build.TAGS
+        if (tags != null && tags.contains("test-keys")) return true
+
+        val rootPaths = arrayOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/su/bin/su",
+            "/data/local/su",
+            "/data/local/bin/su",
+            "/data/local/xbin/su",
+            "/system/app/Superuser.apk",
+            "/sbin/.magisk",
+            "/data/adb/magisk",
+            "/data/adb/ksu"
+        )
+        if (rootPaths.any { File(it).exists() }) return true
+
+        val pathEnv = System.getenv("PATH") ?: ""
+        if (pathEnv.split(":").any { dir -> dir.isNotBlank() && File(dir, "su").exists() }) {
+            return true
+        }
+
+        val rootPackages = arrayOf(
+            "com.topjohnwu.magisk",
+            "eu.chainfire.supersu",
+            "me.weishu.kernelsu",
+            "me.bmax.apatch",
+            "com.noshufou.android.su"
+        )
+        val pm = context.packageManager
+        for (pkg in rootPackages) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0)
+                }
+                return true
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun isHookFrameworkDetected(): Boolean {
+        try {
+            Class.forName("de.robv.android.xposed.XposedBridge")
+            return true
+        } catch (_: Throwable) {
+        }
+
+        return try {
+            val maps = File("/proc/self/maps")
+            if (!maps.canRead()) return false
+            maps.useLines { lines ->
+                lines.any { line ->
+                    val lower = line.lowercase()
+                    lower.contains("frida") ||
+                        lower.contains("xposed") ||
+                        lower.contains("lsposed") ||
+                        lower.contains("substrate")
+                }
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 

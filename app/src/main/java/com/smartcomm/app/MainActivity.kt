@@ -40,7 +40,6 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private var sessionUnlocked = false
         private const val FILTER_GMAIL_CONTACTS = -99
     }
 
@@ -49,6 +48,8 @@ class MainActivity : AppCompatActivity() {
     private var activeTab = ActiveTab.CALLS
     private var callFilter: Int? = null
     private var searchQuery: String = ""
+    private var initialIntentHandled = false
+    private var integrityWarningShown = false
 
     private lateinit var etSearch: EditText
     private lateinit var btnQuickAction: TextView
@@ -68,9 +69,11 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        ContactAndCallStore.syncSystemSmsIfNeeded(this)
-        refreshCurrentTab()
-        promptGmailLinkOnFirstLaunchIfNeeded()
+        if (!SecurityVault.isSessionLocked(this)) {
+            ContactAndCallStore.syncSystemSmsIfNeeded(this)
+            refreshCurrentTab()
+            promptGmailLinkOnFirstLaunchIfNeeded()
+        }
     }
 
     private val roleLauncher = registerForActivityResult(
@@ -95,7 +98,7 @@ class MainActivity : AppCompatActivity() {
 
     private val newMessageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (activeTab == ActiveTab.MESSAGES) {
+            if (!SecurityVault.isSessionLocked(this@MainActivity) && activeTab == ActiveTab.MESSAGES) {
                 renderMessagesTab()
             }
         }
@@ -150,11 +153,8 @@ class MainActivity : AppCompatActivity() {
         scheduleMonthlyGroupsWorker()
         ForceUpdater.checkForForceUpdate(this)
 
-        if (SecurityVault.isAppLockEnabled(this) && !sessionUnlocked) {
-            enforceBiometricLock()
-        } else {
-            handleExternalSmsIntent(intent)
-            switchTab(ActiveTab.CALLS)
+        if (SecurityVault.isSessionLocked(this)) {
+            findViewById<View>(android.R.id.content).visibility = View.INVISIBLE
         }
     }
 
@@ -167,9 +167,14 @@ class MainActivity : AppCompatActivity() {
             IntentFilter("com.smartcomm.app.NEW_MESSAGE"),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        if (!SecurityVault.isAppLockEnabled(this) || sessionUnlocked) {
+        SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
+            if (!initialIntentHandled) {
+                initialIntentHandled = true
+                handleExternalSmsIntent(intent)
+            }
             refreshCurrentTab()
+            checkDeviceIntegrityOnStartup()
         }
     }
 
@@ -178,6 +183,24 @@ class MainActivity : AppCompatActivity() {
         try {
             unregisterReceiver(newMessageReceiver)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun checkDeviceIntegrityOnStartup() {
+        if (integrityWarningShown) return
+        val report = SecurityVault.runIntegrityCheck(this)
+        if (!report.isClean && !isFinishing) {
+            integrityWarningShown = true
+            AlertDialog.Builder(this)
+                .setTitle("Security Integrity Warning")
+                .setMessage(
+                    "SmartComm detected potential tampering or an elevated-risk environment:\n\n" +
+                        report.issues.joinToString("\n") { "• $it" } +
+                        "\n\nReview the Security tab for details."
+                )
+                .setPositiveButton("Open Security Tab") { _, _ -> switchTab(ActiveTab.SECURITY) }
+                .setNegativeButton("Dismiss", null)
+                .show()
         }
     }
 
@@ -212,30 +235,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             Toast.makeText(this, "No Google Account picker found on this device", Toast.LENGTH_LONG).show()
         }
-    }
-
-    private fun enforceBiometricLock() {
-        svMainContent.visibility = View.INVISIBLE
-        SecurityVault.promptBiometricUnlock(
-            this,
-            onSuccess = {
-                sessionUnlocked = true
-                svMainContent.visibility = View.VISIBLE
-                handleExternalSmsIntent(intent)
-                switchTab(ActiveTab.CALLS)
-            },
-            onFailure = {
-                if (!isFinishing) {
-                    AlertDialog.Builder(this)
-                        .setTitle("SmartComm Locked")
-                        .setMessage("Authentication is required to protect your messages and call logs.")
-                        .setCancelable(false)
-                        .setPositiveButton("Unlock") { _, _ -> enforceBiometricLock() }
-                        .setNegativeButton("Exit") { _, _ -> finish() }
-                        .show()
-                }
-            }
-        )
     }
 
     private fun handleExternalSmsIntent(inIntent: Intent?) {
@@ -648,9 +647,10 @@ class MainActivity : AppCompatActivity() {
             allThreads
         } else {
             allThreads.filter {
+                val preview = SmsCrypto.resolveForDisplay(this, it.displayNumber, it.lastMessage.body).displayText
                 it.displayName.contains(searchQuery, ignoreCase = true) ||
                     it.displayNumber.contains(searchQuery, ignoreCase = true) ||
-                    it.lastMessage.body.contains(searchQuery, ignoreCase = true)
+                    preview.contains(searchQuery, ignoreCase = true)
             }
         }
 
@@ -670,6 +670,14 @@ class MainActivity : AppCompatActivity() {
         for (thread in filtered) {
             val alertMode = MessageNotifications.getAlertMode(this, thread.displayNumber)
             val badge = MessageNotifications.alertBadge(alertMode)
+            val e2eeOn = SmsCrypto.isE2eeEnabled(this, thread.displayNumber)
+            val lockPrefix = if (e2eeOn) "🔒 " else ""
+            val previewResolved = SmsCrypto.resolveForDisplay(this, thread.displayNumber, thread.lastMessage.body)
+            val previewText = if (previewResolved.isEncrypted && previewResolved.decryptedOk) {
+                "🔒 ${previewResolved.displayText}"
+            } else {
+                previewResolved.displayText
+            }
 
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -716,7 +724,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             val tvName = TextView(this).apply {
-                text = "${thread.displayName}$badge"
+                text = "$lockPrefix${thread.displayName}$badge"
                 setTextColor(Color.WHITE)
                 textSize = 15f
                 isSingleLine = true
@@ -756,8 +764,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             val tvPreview = TextView(this).apply {
-                text = thread.lastMessage.body.replace("\n", " ")
-                setTextColor(Color.parseColor("#9AA4B2"))
+                text = previewText.replace("\n", " ")
+                setTextColor(if (previewResolved.isEncrypted) Color.parseColor("#A5D6A7") else Color.parseColor("#9AA4B2"))
                 textSize = 13f
                 isSingleLine = true
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -882,14 +890,15 @@ class MainActivity : AppCompatActivity() {
 
         val linkedGmail = ContactAndCallStore.getLinkedGmail(this)
         val apiConfigured = MessageStore.getCallerApiUrl(this).startsWith("https://")
+        val integrity = SecurityVault.runIntegrityCheck(this)
 
         val shieldCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = UiHelpers.makeRoundedDrawable(
                 this@MainActivity,
-                Color.parseColor("#0F294A"),
+                if (integrity.isClean) Color.parseColor("#0F294A") else Color.parseColor("#3B1218"),
                 16,
-                Color.parseColor("#D4AF37")
+                if (integrity.isClean) Color.parseColor("#D4AF37") else Color.parseColor("#EF5350")
             )
             val pad = UiHelpers.dp(this@MainActivity, 16)
             setPadding(pad, pad, pad, pad)
@@ -903,13 +912,23 @@ class MainActivity : AppCompatActivity() {
 
         val tvShieldTitle = TextView(this).apply {
             text = "SmartComm Shield v${ForceUpdater.CURRENT_VERSION}  •  IGL"
-            setTextColor(Color.parseColor("#D4AF37"))
+            setTextColor(if (integrity.isClean) Color.parseColor("#D4AF37") else Color.parseColor("#FF8A80"))
             textSize = 17f
         }
+
+        val integrityLine = if (integrity.isClean) {
+            "• Root, Debugger, Hook & Tamper Scan: CLEAN ✓"
+        } else {
+            "• INTEGRITY ALERTS:\n" + integrity.issues.joinToString("\n") { "   ⚠ $it" }
+        }
+
         val tvShieldDetails = TextView(this).apply {
-            text = "• Hardware AES-256-GCM Encrypted Storage: ACTIVE\n" +
-                "• Keystore & SHA-256 Verified Updater: ACTIVE\n" +
-                "• Strict HTTPS / Anti-MITM Proxy Block: ACTIVE\n" +
+            text = "$integrityLine\n" +
+                "• Release Cert Pin: ${integrity.certFingerprintShort}\n" +
+                "• Fail-Closed Hardware AES-256-GCM Vault: ACTIVE\n" +
+                "• Mandatory SHA-256 + Keystore OTA Gate: ACTIVE\n" +
+                "• Android 12+ Cloud & Cable Transfer Block: ACTIVE\n" +
+                "• SmartComm-to-SmartComm E2EE SMS: READY (Tap E2EE in any chat)\n" +
                 "• Caller ID API: ${if (apiConfigured) "CONFIGURED" else "NOT SET"}\n" +
                 "• Contact Sync Gmail: ${if (linkedGmail.isNotBlank()) linkedGmail else "NOT LINKED"}"
             setTextColor(Color.parseColor("#E3F2FD"))
@@ -919,6 +938,59 @@ class MainActivity : AppCompatActivity() {
         shieldCard.addView(tvShieldTitle)
         shieldCard.addView(tvShieldDetails)
         llMainList.addView(shieldCard)
+
+        llMainList.addView(
+            createDarkButton("Run Root & Anti-Tamper Integrity Scan", "#142942") {
+                val fresh = SecurityVault.runIntegrityCheck(this)
+                val msg = if (fresh.isClean) {
+                    "All checks passed.\n\nNo root binaries, debuggers, Frida/Xposed hooks, or certificate tampering detected.\nCert Pin: ${fresh.certFingerprintShort}"
+                } else {
+                    "Detected risks:\n\n" + fresh.issues.joinToString("\n") { "• $it" }
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(if (fresh.isClean) "Integrity Check: CLEAN ✓" else "Integrity Check: ALERT")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show()
+                renderSecurityTab()
+            }
+        )
+
+        val lockEnabled = SecurityVault.isAppLockEnabled(this)
+        llMainList.addView(
+            createDarkButton(
+                "Biometric / PIN App Lock (Auto-Relock 10s): ${if (lockEnabled) "ON" else "OFF"}",
+                if (lockEnabled) "#1B5E20" else "#1E2530"
+            ) {
+                SecurityVault.setAppLockEnabled(this, !lockEnabled)
+                Toast.makeText(this, "App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                renderSecurityTab()
+            }
+        )
+
+        if (lockEnabled) {
+            llMainList.addView(
+                createDarkButton("Lock SmartComm Now", "#5C1D24") {
+                    SecurityVault.lockNow()
+                    SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+                        renderSecurityTab()
+                    }
+                }
+            )
+        }
+
+        val screenProtected = SecurityVault.isAntiScreenshotEnabled(this)
+        llMainList.addView(
+            createDarkButton(
+                "Anti-Screenshot & Spy Block: ${if (screenProtected) "ON" else "OFF"}",
+                if (screenProtected) "#1B5E20" else "#1E2530"
+            ) {
+                SecurityVault.setAntiScreenshotEnabled(this, !screenProtected)
+                SecurityVault.applyScreenProtection(this)
+                Toast.makeText(this, "Screenshot block ${if (!screenProtected) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                renderSecurityTab()
+            }
+        )
 
         llMainList.addView(
             createDarkButton(
@@ -947,32 +1019,6 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         }
-
-        val lockEnabled = SecurityVault.isAppLockEnabled(this)
-        llMainList.addView(
-            createDarkButton(
-                "Biometric / PIN App Lock: ${if (lockEnabled) "ON" else "OFF"}",
-                if (lockEnabled) "#1B5E20" else "#1E2530"
-            ) {
-                SecurityVault.setAppLockEnabled(this, !lockEnabled)
-                sessionUnlocked = true
-                Toast.makeText(this, "App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
-                renderSecurityTab()
-            }
-        )
-
-        val screenProtected = SecurityVault.isAntiScreenshotEnabled(this)
-        llMainList.addView(
-            createDarkButton(
-                "Anti-Screenshot & Spy Block: ${if (screenProtected) "ON" else "OFF"}",
-                if (screenProtected) "#1B5E20" else "#1E2530"
-            ) {
-                SecurityVault.setAntiScreenshotEnabled(this, !screenProtected)
-                SecurityVault.applyScreenProtection(this)
-                Toast.makeText(this, "Screenshot block ${if (!screenProtected) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
-                renderSecurityTab()
-            }
-        )
 
         llMainList.addView(createDarkButton("Set as Default SMS App", "#1D6BFF") { requestDefaultSmsRole() })
         llMainList.addView(createDarkButton("Enable Caller ID Call Screening", "#1E2530") { requestCallScreeningRole() })
@@ -1127,8 +1173,12 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Blocked: Only secure HTTPS URLs are permitted", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
-                MessageStore.saveCallerApi(this, url, etKey.text.toString())
-                Toast.makeText(this, "Caller ID API saved securely", Toast.LENGTH_SHORT).show()
+                val saved = MessageStore.saveCallerApi(this, url, etKey.text.toString())
+                if (saved) {
+                    Toast.makeText(this, "Caller ID API saved securely", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Hardware encryption failed — API key not saved", Toast.LENGTH_LONG).show()
+                }
                 if (activeTab == ActiveTab.SECURITY) renderSecurityTab()
             }
             .setNegativeButton("Cancel", null)

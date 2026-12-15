@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.provider.CallLog
 import android.view.Gravity
+import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -92,14 +93,24 @@ class CallerProfileActivity : AppCompatActivity() {
                     DialpadSheet.showSaveContactDialog(this@CallerProfileActivity, phoneNumber) {
                         displayName = ContactAndCallStore.resolveContactName(this@CallerProfileActivity, phoneNumber)
                         refreshHeader()
-                        visibility = android.view.View.GONE
+                        visibility = View.GONE
                     }
                 }
             }
             hero.addView(btnSaveGmail)
         }
 
-        renderCallHistory()
+        if (SecurityVault.isSessionLocked(this)) {
+            findViewById<View>(android.R.id.content).visibility = View.INVISIBLE
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        SecurityVault.applyScreenProtection(this)
+        SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+            renderCallHistory()
+        }
     }
 
     private fun refreshHeader() {
