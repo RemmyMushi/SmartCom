@@ -266,7 +266,7 @@ class ChatActivity : AppCompatActivity() {
                 18,
                 Color.parseColor("#D4AF37")
             )
-            etInput.hint = "🔒 Encrypted SmartComm SMS..."
+            etInput.hint = "🔒 Encrypted SmartComm SMS (SC2)..."
         } else {
             btnChatE2ee.text = "E2EE"
             btnChatE2ee.setTextColor(Color.parseColor("#C5CEDB"))
@@ -281,7 +281,8 @@ class ChatActivity : AppCompatActivity() {
     }
 
     private fun showE2eeSetupDialog() {
-        val hasPass = !SmsCrypto.getPassphrase(this, contactNumber).isNullOrBlank()
+        val existingPass = SmsCrypto.getPassphrase(this, contactNumber)
+        val hasPass = !existingPass.isNullOrBlank()
         val isEnabled = SmsCrypto.isE2eeEnabled(this, contactNumber)
 
         val layout = LinearLayout(this).apply {
@@ -290,15 +291,19 @@ class ChatActivity : AppCompatActivity() {
         }
 
         val tvInfo = TextView(this).apply {
-            text = "SmartComm-to-SmartComm Encrypted SMS (AES-256-GCM).\n" +
-                "Both you and $contactName must set the exact same shared passphrase. Carriers and interceptors only see scrambled SC1: ciphertext."
+            text = "Hardened SmartComm E2EE SMS (SC2: AES-256-GCM + 600k PBKDF2 + Anti-Replay).\n" +
+                "Both you and $contactName must set the exact same shared passphrase (minimum ${SmsCrypto.MIN_PASSPHRASE_LENGTH} characters). Carriers only see scrambled SC2: ciphertext."
             setTextColor(Color.parseColor("#B0BEC5"))
             textSize = 12f
             setPadding(0, 0, 0, 16)
         }
 
         val etPass = EditText(this).apply {
-            hint = if (hasPass) "Enter new passphrase to replace existing" else "Shared passphrase (min 4 chars)"
+            hint = if (hasPass) {
+                "Enter new passphrase (min ${SmsCrypto.MIN_PASSPHRASE_LENGTH} chars) to replace"
+            } else {
+                "Shared passphrase (min ${SmsCrypto.MIN_PASSPHRASE_LENGTH} chars)"
+            }
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
 
@@ -311,13 +316,25 @@ class ChatActivity : AppCompatActivity() {
             .setPositiveButton(if (hasPass && !isEnabled) "Save & Enable" else "Save Passphrase") { _, _ ->
                 val entered = etPass.text.toString().trim()
                 if (entered.isBlank() && hasPass) {
+                    if ((existingPass?.length ?: 0) < SmsCrypto.MIN_PASSPHRASE_LENGTH) {
+                        Toast.makeText(
+                            this,
+                            "Upgrade required: enter a stronger passphrase (at least ${SmsCrypto.MIN_PASSPHRASE_LENGTH} characters)",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setPositiveButton
+                    }
                     SmsCrypto.setE2eeEnabled(this, contactNumber, true)
                     Toast.makeText(this, "Encrypted SMS turned ON", Toast.LENGTH_SHORT).show()
-                } else if (entered.length < 4) {
-                    Toast.makeText(this, "Use at least 4 characters for the shared passphrase", Toast.LENGTH_LONG).show()
+                } else if (entered.length < SmsCrypto.MIN_PASSPHRASE_LENGTH) {
+                    Toast.makeText(
+                        this,
+                        "Passphrase must be at least ${SmsCrypto.MIN_PASSPHRASE_LENGTH} characters for strong offline brute-force resistance",
+                        Toast.LENGTH_LONG
+                    ).show()
                     return@setPositiveButton
                 } else if (SmsCrypto.setPassphrase(this, contactNumber, entered)) {
-                    Toast.makeText(this, "Shared E2EE key saved & enabled", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Hardened SC2 E2EE key saved & enabled", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "Keystore encryption error — passphrase not saved", Toast.LENGTH_LONG).show()
                 }
@@ -378,7 +395,7 @@ class ChatActivity : AppCompatActivity() {
 
         if (messages.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "Conversation with $contactName ($contactNumber).\nPinch in or out to resize text • Tap E2EE above for AES-256 encrypted SMS."
+                text = "Conversation with $contactName ($contactNumber).\nPinch in or out to resize text • Tap E2EE above for SC2 encrypted SMS."
                 setTextColor(Color.parseColor("#8A94A6"))
                 gravity = Gravity.CENTER
                 textSize = 13f

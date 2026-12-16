@@ -6,6 +6,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.provider.Telephony
 import android.widget.Toast
@@ -300,18 +302,24 @@ object SmartRouter {
             return
         }
 
-        // SmartComm-to-SmartComm E2EE: encrypt outgoing SMS when enabled (fail-closed, never double-encrypt)
+        // SmartComm-to-SmartComm E2EE (SC2:): fail-closed, never falls back to plaintext
         val bodyToSend = if (!SmsCrypto.isEncryptedPayload(rawFormatted) &&
             SmsCrypto.isE2eeEnabled(context, recipient)
         ) {
             val passphrase = SmsCrypto.getPassphrase(context, recipient)
             val encryptedPayload = if (!passphrase.isNullOrBlank()) {
-                SmsCrypto.encryptForSms(rawFormatted, passphrase)
+                SmsCrypto.encryptForSms(rawFormatted, passphrase, timestamp)
             } else {
                 null
             }
             if (encryptedPayload == null) {
-                Toast.makeText(context, "E2EE encryption failed — message blocked (not sent in plaintext)", Toast.LENGTH_LONG).show()
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        context.applicationContext,
+                        "E2EE encryption failed — message blocked (not sent in plaintext)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
                 return
             }
             encryptedPayload
@@ -483,7 +491,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.3.1"
+    const val CURRENT_VERSION = "2.3.2"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {
@@ -497,7 +505,7 @@ object ForceUpdater {
 
                 val json = JSONObject(conn.inputStream.bufferedReader().readText())
                 val latestTag = json.optString("tag_name").removePrefix("v").trim()
-                if (latestTag.isBlank() || latestTag == CURRENT_VERSION) {
+                if (latestTag.isBlank() || !isNewerVersion(latestTag, CURRENT_VERSION)) {
                     if (showUpToDateToast) {
                         activity.runOnUiThread {
                             Toast.makeText(activity, "SmartComm v$CURRENT_VERSION is up to date", Toast.LENGTH_SHORT).show()
@@ -540,6 +548,29 @@ object ForceUpdater {
             } catch (_: Exception) {
             }
         }.start()
+    }
+
+    // True numeric semantic version comparison (prevents downgrades or mislabeled tags from triggering OTA)
+    private fun isNewerVersion(candidate: String, current: String): Boolean {
+        val candParts = parseVersionParts(candidate)
+        val currParts = parseVersionParts(current)
+        if (candParts.isEmpty() || currParts.isEmpty()) return false
+        val len = maxOf(candParts.size, currParts.size)
+        for (i in 0 until len) {
+            val c = candParts.getOrElse(i) { 0 }
+            val cur = currParts.getOrElse(i) { 0 }
+            if (c != cur) return c > cur
+        }
+        return false
+    }
+
+    private fun parseVersionParts(version: String): List<Int> {
+        val clean = version.trim().removePrefix("v").substringBefore("-")
+        val parts = clean.split(".")
+        if (parts.isEmpty()) return emptyList()
+        return parts.map { seg ->
+            seg.takeWhile { it.isDigit() }.toIntOrNull() ?: return emptyList()
+        }
     }
 
     private fun isAllowedUpdateUrl(url: String): Boolean {

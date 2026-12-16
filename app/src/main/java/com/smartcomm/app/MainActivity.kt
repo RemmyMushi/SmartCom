@@ -925,10 +925,10 @@ class MainActivity : AppCompatActivity() {
         val tvShieldDetails = TextView(this).apply {
             text = "$integrityLine\n" +
                 "• Release Cert Pin: ${integrity.certFingerprintShort}\n" +
-                "• Fail-Closed Hardware AES-256-GCM Vault: ACTIVE\n" +
-                "• Mandatory SHA-256 + Keystore OTA Gate: ACTIVE\n" +
-                "• Android 12+ Cloud & Cable Transfer Block: ACTIVE\n" +
-                "• SmartComm-to-SmartComm E2EE SMS: READY (Tap E2EE in any chat)\n" +
+                "• Hardened R8 Anti-Reverse-Engineering: ACTIVE\n" +
+                "• Fail-Closed Strong Biometric & AES-256 Vault: ACTIVE\n" +
+                "• Mandatory SHA-256 + Semantic-Version OTA Gate: ACTIVE\n" +
+                "• SC2 E2EE SMS (600k PBKDF2 + Anti-Replay): READY\n" +
                 "• Caller ID API: ${if (apiConfigured) "CONFIGURED" else "NOT SET"}\n" +
                 "• Contact Sync Gmail: ${if (linkedGmail.isNotBlank()) linkedGmail else "NOT LINKED"}"
             setTextColor(Color.parseColor("#E3F2FD"))
@@ -959,11 +959,19 @@ class MainActivity : AppCompatActivity() {
         val lockEnabled = SecurityVault.isAppLockEnabled(this)
         llMainList.addView(
             createDarkButton(
-                "Biometric / PIN App Lock (Auto-Relock 10s): ${if (lockEnabled) "ON" else "OFF"}",
+                "Strong Biometric / PIN Lock (Auto-Relock 10s): ${if (lockEnabled) "ON" else "OFF"}",
                 if (lockEnabled) "#1B5E20" else "#1E2530"
             ) {
+                if (!lockEnabled && !SecurityVault.canUseStrongAuth(this)) {
+                    Toast.makeText(
+                        this,
+                        "Set a phone PIN, pattern, password, or strong fingerprint in Android Settings first",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@createDarkButton
+                }
                 SecurityVault.setAppLockEnabled(this, !lockEnabled)
-                Toast.makeText(this, "App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Strong App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
                 renderSecurityTab()
             }
         )

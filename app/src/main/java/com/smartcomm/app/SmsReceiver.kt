@@ -20,8 +20,17 @@ class SmsReceiver : BroadcastReceiver() {
                 grouped.getOrPut(sender) { StringBuilder() }.append(msg.messageBody ?: "")
             }
 
+            var acceptedAny = false
             for ((sender, body) in grouped) {
                 val fullBody = body.toString()
+
+                // Reject replayed SC2:/SC1: ciphertexts before saving or notifying
+                if (SmsCrypto.isEncryptedPayload(fullBody) &&
+                    SmsCrypto.checkAndRecordIncomingReplay(context, sender, fullBody)
+                ) {
+                    continue
+                }
+
                 MessageStore.saveMessage(
                     context,
                     ChatMessage(
@@ -35,8 +44,11 @@ class SmsReceiver : BroadcastReceiver() {
                 )
                 MessageStore.markOutgoingAsReadForContact(context, sender)
                 MessageNotifications.showIncomingSms(context, sender, fullBody, receivedSubId)
+                acceptedAny = true
             }
-            SmartRouter.notifyUi(context)
+            if (acceptedAny) {
+                SmartRouter.notifyUi(context)
+            }
         }
     }
 }

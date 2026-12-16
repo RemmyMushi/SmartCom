@@ -2,6 +2,7 @@ package com.smartcomm.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -106,6 +107,7 @@ object SecurityVault {
     fun onAppReturnedToForeground() {
         if (backgroundedAtMs > 0L && (SystemClock.elapsedRealtime() - backgroundedAtMs) >= RELOCK_TIMEOUT_MS) {
             sessionUnlocked = false
+            SmsCrypto.clearMemoryCache()
         }
         backgroundedAtMs = 0L
     }
@@ -113,6 +115,7 @@ object SecurityVault {
     fun lockNow() {
         sessionUnlocked = false
         backgroundedAtMs = 0L
+        SmsCrypto.clearMemoryCache()
     }
 
     fun markSessionUnlocked() {
@@ -122,6 +125,19 @@ object SecurityVault {
 
     fun isSessionLocked(context: Context): Boolean =
         isAppLockEnabled(context) && !sessionUnlocked
+
+    fun canUseStrongAuth(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bm = BiometricManager.from(context)
+            bm.canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            ) == BiometricManager.BIOMETRIC_SUCCESS
+        } else {
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            km?.isDeviceSecure == true
+        }
+    }
 
     fun enforceLockIfNeeded(
         activity: FragmentActivity,
@@ -151,7 +167,7 @@ object SecurityVault {
                 if (!activity.isFinishing) {
                     AlertDialog.Builder(activity)
                         .setTitle("SmartComm Locked")
-                        .setMessage("Verify your fingerprint or phone PIN to access SmartComm.")
+                        .setMessage("Strong biometric or device PIN verification is required to access SmartComm.")
                         .setCancelable(false)
                         .setPositiveButton("Unlock") { _, _ ->
                             enforceLockIfNeeded(activity, contentView, onUnlocked)
@@ -202,6 +218,11 @@ object SecurityVault {
         onSuccess: () -> Unit,
         onFailure: () -> Unit
     ) {
+        if (!canUseStrongAuth(activity)) {
+            onFailure()
+            return
+        }
+
         val executor = ContextCompat.getMainExecutor(activity)
         val prompt = BiometricPrompt(
             activity,
@@ -223,7 +244,7 @@ object SecurityVault {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL
             )
         } else {
@@ -234,7 +255,8 @@ object SecurityVault {
         try {
             prompt.authenticate(builder.build())
         } catch (_: Exception) {
-            onSuccess()
+            // Fail-closed: never unlock SmartComm if BiometricPrompt throws an error
+            onFailure()
         }
     }
 
