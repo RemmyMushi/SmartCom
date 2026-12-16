@@ -29,18 +29,21 @@ data class ContactThread(
 data class ContactEntry(
     val name: String,
     val number: String,
-    val accountName: String?
+    val accountName: String?,
+    val isStarred: Boolean = false
 )
 
 object ContactAndCallStore {
     private const val PREFS_ACCOUNT = "smartcomm_account_prefs"
 
-    fun saveLinkedGmail(context: Context, email: String) {
+    fun saveLinkedGmail(context: Context, email: String): Boolean {
+        val encrypted = SecurityVault.encryptStrict(email.trim()) ?: return false
         context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
             .edit()
-            .putString("linked_gmail", SecurityVault.encrypt(email.trim()))
+            .putString("linked_gmail", encrypted)
             .putBoolean("gmail_prompted_v220", true)
             .apply()
+        return true
     }
 
     fun getLinkedGmail(context: Context): String {
@@ -103,10 +106,10 @@ object ContactAndCallStore {
         return resolved != rawNumber && resolved != "Unknown"
     }
 
-    fun getSyncedContacts(
+    fun getAllContacts(
         context: Context,
         query: String = "",
-        preferLinkedGmailOnly: Boolean = false
+        starredOnly: Boolean = false
     ): List<ContactEntry> {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
             != PackageManager.PERMISSION_GRANTED
@@ -122,31 +125,35 @@ object ContactAndCallStore {
                 val projection = arrayOf(
                     ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                     ContactsContract.CommonDataKinds.Phone.NUMBER,
-                    ContactsContract.RawContacts.ACCOUNT_NAME
+                    ContactsContract.RawContacts.ACCOUNT_NAME,
+                    ContactsContract.CommonDataKinds.Phone.STARRED
                 )
-                val selection = if (!accountFilter.isNullOrBlank()) {
-                    "${ContactsContract.RawContacts.ACCOUNT_NAME} = ?"
-                } else {
-                    null
+                val selParts = mutableListOf<String>()
+                val selArgs = mutableListOf<String>()
+                if (!accountFilter.isNullOrBlank()) {
+                    selParts.add("${ContactsContract.RawContacts.ACCOUNT_NAME} = ?")
+                    selArgs.add(accountFilter)
                 }
-                val selectionArgs = if (!accountFilter.isNullOrBlank()) {
-                    arrayOf(accountFilter)
-                } else {
-                    null
+                if (starredOnly) {
+                    selParts.add("${ContactsContract.CommonDataKinds.Phone.STARRED} = 1")
                 }
+                val selection = if (selParts.isEmpty()) null else selParts.joinToString(" AND ")
+                val selectionArgs = if (selArgs.isEmpty()) null else selArgs.toTypedArray()
+
                 context.contentResolver.query(
                     ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                     projection,
                     selection,
                     selectionArgs,
-                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} COLLATE NOCASE ASC"
                 )?.use { cursor ->
                     val q = query.trim()
                     val qDigits = q.filter { it.isDigit() }
-                    while (cursor.moveToNext() && results.size < 200) {
+                    while (cursor.moveToNext()) {
                         val name = cursor.getString(0)?.trim().orEmpty()
                         val number = cursor.getString(1)?.trim().orEmpty()
                         val account = cursor.getString(2)?.trim()
+                        val starred = cursor.getInt(3) == 1
                         if (number.isBlank()) continue
 
                         val matches = q.isBlank() ||
@@ -155,13 +162,17 @@ object ContactAndCallStore {
                             (qDigits.isNotBlank() && number.filter { it.isDigit() }.contains(qDigits))
 
                         if (matches) {
-                            val dedupeKey = "${normalizeNumber(number)}_${name.lowercase()}"
-                            if (!results.containsKey(dedupeKey)) {
+                            val dedupeKey = normalizeNumber(number)
+                            val existing = results[dedupeKey]
+                            if (existing == null) {
                                 results[dedupeKey] = ContactEntry(
                                     name = name.ifBlank { number },
                                     number = number,
-                                    accountName = account
+                                    accountName = account,
+                                    isStarred = starred
                                 )
+                            } else if (starred && !existing.isStarred) {
+                                results[dedupeKey] = existing.copy(isStarred = true)
                             }
                         }
                     }
@@ -173,10 +184,20 @@ object ContactAndCallStore {
         if (linkedGmail.isNotBlank()) {
             runQuery(linkedGmail)
         }
-        if (!preferLinkedGmailOnly && results.size < 200) {
-            runQuery(null)
-        }
-        return results.values.toList()
+        runQuery(null)
+
+        return results.values.sortedBy { it.name.lowercase() }
+    }
+
+    fun getSyncedContacts(
+        context: Context,
+        query: String = "",
+        preferLinkedGmailOnly: Boolean = false
+    ): List<ContactEntry> {
+        val all = getAllContacts(context, query, starredOnly = false)
+        if (!preferLinkedGmailOnly) return all
+        val gmail = getLinkedGmail(context)
+        return if (gmail.isBlank()) all else all.filter { it.accountName.equals(gmail, ignoreCase = true) }
     }
 
     fun saveContactToGmail(context: Context, name: String, number: String): Boolean {

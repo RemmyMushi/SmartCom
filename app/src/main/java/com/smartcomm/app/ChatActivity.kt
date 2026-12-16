@@ -1,5 +1,6 @@
 package com.smartcomm.app
 
+import android.Manifest
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -12,6 +13,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
 import android.text.Layout
+import android.text.util.Linkify
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -29,6 +31,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,7 +51,11 @@ class ChatActivity : AppCompatActivity() {
     private var contactName: String = ""
     private var activeChatSubId: Int = -1
     private var quotedText: String? = null
-    private var selectedImageUri: Uri? = null
+    private var selectedAttachmentUri: Uri? = null
+    private var selectedAttachmentMime: String? = null
+    private var selectedAttachmentLabel: String? = null
+    private var pendingCameraUri: Uri? = null
+    private var pendingLocationAction: AttachmentAction? = null
     private var chatFontSizeSp: Float = 15f
 
     private val messageTextViews = mutableListOf<TextView>()
@@ -57,7 +65,8 @@ class ChatActivity : AppCompatActivity() {
     private lateinit var llContainer: LinearLayout
     private lateinit var etInput: EditText
     private lateinit var tvQuotedPreview: TextView
-    private lateinit var tvImagePreview: TextView
+    private lateinit var tvAttachmentPreview: TextView
+    private lateinit var tvLiveLocationBanner: TextView
     private lateinit var tvSimSelector: TextView
     private lateinit var tvAvatar: TextView
     private lateinit var tvChatName: TextView
@@ -68,9 +77,63 @@ class ChatActivity : AppCompatActivity() {
         ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            selectedImageUri = uri
-            tvImagePreview.text = "Photo attached — will auto-switch to MMS (Tap to remove)"
-            tvImagePreview.visibility = View.VISIBLE
+            attachFile(uri, "image/*", "[Photo]")
+        }
+    }
+
+    private val videoPicker = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            attachFile(uri, "video/*", "[Video]")
+        }
+    }
+
+    private val audioPicker = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            attachFile(uri, "audio/*", "[Audio]")
+        }
+    }
+
+    private val documentPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            val mime = contentResolver.getType(uri) ?: "*/*"
+            val fileName = AttachmentSheet.getDisplayName(this, uri)
+            attachFile(uri, mime, "[Document: $fileName]")
+        }
+    }
+
+    private val cameraLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            attachFile(uri, "image/jpeg", "[Camera Photo]")
+        }
+        pendingCameraUri = null
+    }
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val action = pendingLocationAction
+        pendingLocationAction = null
+        if (LocationHelper.hasLocationPermission(this)) {
+            if (action == AttachmentAction.CURRENT_LOCATION) {
+                sendCurrentLocationPin()
+            } else if (action == AttachmentAction.LIVE_LOCATION) {
+                showLiveLocationDurationDialog()
+            }
+        } else {
+            Toast.makeText(this, "Location permission is required to share GPS pins", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -82,6 +145,7 @@ class ChatActivity : AppCompatActivity() {
                 activeChatSubId = latestIncomingSub
                 refreshSimSelector()
             }
+            refreshLiveLocationBanner()
             renderMessages()
         }
     }
@@ -99,7 +163,8 @@ class ChatActivity : AppCompatActivity() {
         llContainer = findViewById(R.id.llChatContainer)
         etInput = findViewById(R.id.etChatInput)
         tvQuotedPreview = findViewById(R.id.tvChatQuotedPreview)
-        tvImagePreview = findViewById(R.id.tvChatImagePreview)
+        tvAttachmentPreview = findViewById(R.id.tvChatImagePreview)
+        tvLiveLocationBanner = findViewById(R.id.tvLiveLocationBanner)
         tvSimSelector = findViewById(R.id.tvChatSimSelector)
         tvAvatar = findViewById(R.id.tvChatAvatar)
         tvChatName = findViewById(R.id.tvChatName)
@@ -139,13 +204,30 @@ class ChatActivity : AppCompatActivity() {
 
         btnChatE2ee.setOnClickListener { showE2eeSetupDialog() }
 
+        tvLiveLocationBanner.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Stop Live Location?")
+                .setMessage("Stop sharing automatic GPS updates with $contactName?")
+                .setPositiveButton("Stop Sharing") { _, _ ->
+                    LocationHelper.stopLiveLocation(this, contactNumber)
+                    val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
+                    SmartRouter.sendMessage(this, contactNumber, "Live Location sharing ended.", null, null, null, subId)
+                    refreshLiveLocationBanner()
+                    renderMessages()
+                }
+                .setNegativeButton("Keep Sharing", null)
+                .show()
+        }
+
         val btnCall = findViewById<TextView>(R.id.btnChatCall)
         btnCall.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 18)
         btnCall.setOnClickListener { UiHelpers.placeCall(this, contactNumber) }
 
         val btnAttach = findViewById<TextView>(R.id.btnChatAttach)
         btnAttach.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1E2530"), 21)
-        btnAttach.setOnClickListener { imagePicker.launch("image/*") }
+        btnAttach.setOnClickListener {
+            AttachmentSheet.show(this) { action -> handleAttachmentAction(action) }
+        }
 
         etInput.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1A1E24"), 21)
 
@@ -171,9 +253,8 @@ class ChatActivity : AppCompatActivity() {
             quotedText = null
             tvQuotedPreview.visibility = View.GONE
         }
-        tvImagePreview.setOnClickListener {
-            selectedImageUri = null
-            tvImagePreview.visibility = View.GONE
+        tvAttachmentPreview.setOnClickListener {
+            clearAttachment()
         }
 
         bindIntent(intent)
@@ -213,6 +294,146 @@ class ChatActivity : AppCompatActivity() {
         tvChatNumber.text = contactNumber
     }
 
+    private fun handleAttachmentAction(action: AttachmentAction) {
+        when (action) {
+            AttachmentAction.GALLERY -> imagePicker.launch("image/*")
+            AttachmentAction.VIDEO -> videoPicker.launch("video/*")
+            AttachmentAction.AUDIO -> audioPicker.launch("audio/*")
+            AttachmentAction.DOCUMENT -> documentPicker.launch(arrayOf("*/*"))
+            AttachmentAction.CAMERA -> launchCameraCapture()
+            AttachmentAction.CONTACT -> {
+                ContactPickerSheet.showSingleSelect(this, "Attach Contact Card") { chosen ->
+                    val cardText = "👤 Contact: ${chosen.name}\nPhone: ${chosen.number}"
+                    AlertDialog.Builder(this)
+                        .setTitle("Share Contact Card")
+                        .setMessage(cardText)
+                        .setPositiveButton("Send Now") { _, _ ->
+                            val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
+                            SmartRouter.sendMessage(this, contactNumber, cardText, quotedText, null, null, subId)
+                            quotedText = null
+                            tvQuotedPreview.visibility = View.GONE
+                            renderMessages()
+                        }
+                        .setNeutralButton("Insert in Message") { _, _ ->
+                            val existing = etInput.text.toString()
+                            val combined = if (existing.isBlank()) cardText else "$existing\n$cardText"
+                            etInput.setText(combined)
+                            etInput.setSelection(combined.length)
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            }
+            AttachmentAction.CURRENT_LOCATION -> {
+                if (LocationHelper.hasLocationPermission(this)) {
+                    sendCurrentLocationPin()
+                } else {
+                    pendingLocationAction = AttachmentAction.CURRENT_LOCATION
+                    locationPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
+                }
+            }
+            AttachmentAction.LIVE_LOCATION -> {
+                if (LocationHelper.hasLocationPermission(this)) {
+                    showLiveLocationDurationDialog()
+                } else {
+                    pendingLocationAction = AttachmentAction.LIVE_LOCATION
+                    locationPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchCameraCapture() {
+        try {
+            val dir = externalCacheDir ?: cacheDir
+            val photoFile = File(dir, "smartcomm_cam_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", photoFile)
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Unable to open camera on this device", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun attachFile(uri: Uri, mime: String, label: String) {
+        selectedAttachmentUri = uri
+        selectedAttachmentMime = mime
+        selectedAttachmentLabel = label
+        val name = AttachmentSheet.getDisplayName(this, uri)
+        tvAttachmentPreview.text = "Attached $label ($name) — Tap Send to share or tap here to remove"
+        tvAttachmentPreview.visibility = View.VISIBLE
+    }
+
+    private fun clearAttachment() {
+        selectedAttachmentUri = null
+        selectedAttachmentMime = null
+        selectedAttachmentLabel = null
+        tvAttachmentPreview.visibility = View.GONE
+    }
+
+    private fun sendCurrentLocationPin() {
+        Toast.makeText(this, "Getting current GPS location...", Toast.LENGTH_SHORT).show()
+        LocationHelper.fetchCurrentLocation(this) { loc ->
+            if (loc == null) {
+                Toast.makeText(this, "Turn on GPS / Location Services and try again", Toast.LENGTH_LONG).show()
+                return@fetchCurrentLocation
+            }
+            val msg = LocationHelper.formatLocationSms(loc, isLive = false)
+            val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
+            SmartRouter.sendMessage(this, contactNumber, msg, quotedText, null, null, subId)
+            quotedText = null
+            tvQuotedPreview.visibility = View.GONE
+            renderMessages()
+        }
+    }
+
+    private fun showLiveLocationDurationDialog() {
+        val choices = arrayOf(
+            "15 minutes (updates every 5 mins)",
+            "30 minutes (updates every 5 mins)",
+            "60 minutes (updates every 5 mins)"
+        )
+        val durations = intArrayOf(15, 30, 60)
+        AlertDialog.Builder(this)
+            .setTitle("Share Live Location with $contactName")
+            .setItems(choices) { _, which ->
+                val mins = durations[which]
+                val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
+                Toast.makeText(this, "Starting Live Location ($mins min)...", Toast.LENGTH_SHORT).show()
+                LocationHelper.startLiveLocation(this, contactNumber, subId, mins) { started ->
+                    if (started) {
+                        refreshLiveLocationBanner()
+                        renderMessages()
+                        Toast.makeText(this, "Live Location started for $mins minutes", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "Could not acquire GPS fix — enable Location Services", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshLiveLocationBanner() {
+        if (LocationHelper.isLiveLocationActive(this, contactNumber)) {
+            val mins = LocationHelper.remainingLiveMinutes(this, contactNumber)
+            tvLiveLocationBanner.text = "🔴 Live Location active (~$mins min left) — Tap to STOP"
+            tvLiveLocationBanner.visibility = View.VISIBLE
+        } else {
+            tvLiveLocationBanner.visibility = View.GONE
+        }
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(ev)
         if (scaleDetector.isInProgress || ev.pointerCount >= 2) {
@@ -243,6 +464,7 @@ class ChatActivity : AppCompatActivity() {
             MessageNotifications.cancelForContact(this, contactNumber)
             refreshSimSelector()
             refreshE2eeButton()
+            refreshLiveLocationBanner()
             renderMessages()
         }
     }
@@ -276,7 +498,7 @@ class ChatActivity : AppCompatActivity() {
                 18,
                 Color.parseColor("#2E3A4D")
             )
-            etInput.hint = "Message (auto SMS / photo MMS)"
+            etInput.hint = "Message (tap + for files, contacts, location)"
         }
     }
 
@@ -374,17 +596,26 @@ class ChatActivity : AppCompatActivity() {
 
     private fun sendCurrentMessage() {
         val text = etInput.text.toString().trim()
-        if (text.isBlank() && selectedImageUri == null) {
-            Toast.makeText(this, "Type a message or attach a photo", Toast.LENGTH_SHORT).show()
+        if (text.isBlank() && selectedAttachmentUri == null) {
+            Toast.makeText(this, "Type a message or tap + to attach", Toast.LENGTH_SHORT).show()
             return
         }
         val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
-        SmartRouter.sendMessage(this, contactNumber, text, quotedText, selectedImageUri, null, subId)
+        SmartRouter.sendMessage(
+            context = this,
+            recipient = contactNumber,
+            text = text,
+            quotedText = quotedText,
+            attachmentUri = selectedAttachmentUri,
+            existingMsgId = null,
+            subscriptionId = subId,
+            attachmentMime = selectedAttachmentMime,
+            attachmentLabel = selectedAttachmentLabel
+        )
         etInput.text.clear()
         quotedText = null
-        selectedImageUri = null
         tvQuotedPreview.visibility = View.GONE
-        tvImagePreview.visibility = View.GONE
+        clearAttachment()
         renderMessages()
     }
 
@@ -395,7 +626,7 @@ class ChatActivity : AppCompatActivity() {
 
         if (messages.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "Conversation with $contactName ($contactNumber).\nPinch in or out to resize text • Tap E2EE above for SC2 encrypted SMS."
+                text = "Conversation with $contactName ($contactNumber).\nTap + for documents, contacts, or live location • Pinch to zoom text."
                 setTextColor(Color.parseColor("#8A94A6"))
                 gravity = Gravity.CENTER
                 textSize = 13f
@@ -468,6 +699,8 @@ class ChatActivity : AppCompatActivity() {
                 hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
                 textAlignment = View.TEXT_ALIGNMENT_VIEW_START
                 maxWidth = maxTextWidth.coerceAtLeast(UiHelpers.dp(this@ChatActivity, 200))
+                setLinkTextColor(Color.parseColor("#80D8FF"))
+                Linkify.addLinks(this, Linkify.WEB_URLS)
             }
             messageTextViews.add(tvBody)
             bubble.addView(tvBody)

@@ -93,6 +93,19 @@
             android:textStyle="bold" />
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/tvLiveLocationBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#5C1D24"
+        android:gravity="center"
+        android:padding="10dp"
+        android:text="🔴 Live Location Active — Tap to STOP"
+        android:textColor="#FFFFFF"
+        android:textSize="12sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <ScrollView
         android:id="@+id/svChatMessages"
         android:layout_width="match_parent"
@@ -155,7 +168,7 @@
             android:layout_marginEnd="8dp"
             android:layout_weight="1"
             android:background="#1A1E24"
-            android:hint="Message (auto SMS / photo MMS)"
+            android:hint="Message (tap + for files, contacts, location)"
             android:maxLines="4"
             android:minHeight="42dp"
             android:paddingStart="14dp"

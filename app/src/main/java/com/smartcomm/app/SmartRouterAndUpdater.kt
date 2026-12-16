@@ -123,6 +123,7 @@ object MessageStore {
         }
 
         MessageNotifications.cancelForContact(context, number)
+        LocationHelper.stopLiveLocation(context, number)
         SmartRouter.cancelRetryIfNoPending(context)
         SmartRouter.notifyUi(context)
     }
@@ -249,9 +250,11 @@ object SmartRouter {
         recipient: String,
         text: String,
         quotedText: String?,
-        imageUri: Uri?,
+        attachmentUri: Uri?,
         existingMsgId: String? = null,
-        subscriptionId: Int = -1
+        subscriptionId: Int = -1,
+        attachmentMime: String? = null,
+        attachmentLabel: String? = null
     ) {
         val effectiveSubId = if (subscriptionId > 0) {
             subscriptionId
@@ -273,22 +276,36 @@ object SmartRouter {
             System.currentTimeMillis()
         }
 
-        if (imageUri != null) {
-            val mmsIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/*"
+        if (attachmentUri != null) {
+            val resolvedMime = attachmentMime
+                ?: context.contentResolver.getType(attachmentUri)
+                ?: "*/*"
+            val prefixTag = attachmentLabel ?: when {
+                resolvedMime.startsWith("image/") -> "[Photo]"
+                resolvedMime.startsWith("video/") -> "[Video]"
+                resolvedMime.startsWith("audio/") -> "[Audio]"
+                else -> "[Document]"
+            }
+
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = resolvedMime
                 putExtra("address", recipient)
                 putExtra("sms_body", rawFormatted)
-                putExtra(Intent.EXTRA_STREAM, imageUri)
+                putExtra(Intent.EXTRA_TEXT, rawFormatted)
+                putExtra(Intent.EXTRA_STREAM, attachmentUri)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(
-                Intent.createChooser(mmsIntent, "Send MMS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                Intent.createChooser(sendIntent, "Send $prefixTag")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
+
+            val savedBody = if (rawFormatted.isBlank()) prefixTag else "$prefixTag $rawFormatted"
             MessageStore.saveMessage(
                 context,
                 ChatMessage(
                     sender = recipient,
-                    body = "[MMS Photo] $rawFormatted",
+                    body = savedBody,
                     isIncoming = false,
                     timestamp = timestamp,
                     hasMedia = true,
@@ -462,7 +479,7 @@ class SmsRetryWorker(appContext: Context, params: WorkerParameters) :
                 recipient = msg.sender,
                 text = msg.body,
                 quotedText = null,
-                imageUri = null,
+                attachmentUri = null,
                 existingMsgId = msg.id,
                 subscriptionId = msg.subscriptionId
             )
@@ -491,7 +508,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.3.2"
+    const val CURRENT_VERSION = "2.4.0"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {
@@ -550,7 +567,6 @@ object ForceUpdater {
         }.start()
     }
 
-    // True numeric semantic version comparison (prevents downgrades or mislabeled tags from triggering OTA)
     private fun isNewerVersion(candidate: String, current: String): Boolean {
         val candParts = parseVersionParts(candidate)
         val currParts = parseVersionParts(current)

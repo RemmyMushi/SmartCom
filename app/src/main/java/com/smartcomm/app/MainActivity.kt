@@ -19,10 +19,13 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -39,13 +42,16 @@ import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
-    companion object {
-        private const val FILTER_GMAIL_CONTACTS = -99
+    private enum class ActiveTab { CALLS, MESSAGES, GROUPS, SECURITY }
+    private enum class CallSubMode { HISTORY, CONTACTS, FAVORITES }
+
+    private sealed class DirectoryRow {
+        data class LetterHeader(val letter: String) : DirectoryRow()
+        data class ContactItem(val entry: ContactEntry) : DirectoryRow()
     }
 
-    private enum class ActiveTab { CALLS, MESSAGES, GROUPS, SECURITY }
-
     private var activeTab = ActiveTab.CALLS
+    private var callSubMode = CallSubMode.HISTORY
     private var callFilter: Int? = null
     private var searchQuery: String = ""
     private var initialIntentHandled = false
@@ -59,6 +65,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llFrequentContacts: LinearLayout
     private lateinit var svMainContent: ScrollView
     private lateinit var llMainList: LinearLayout
+
+    private lateinit var llContactsDirectoryContainer: LinearLayout
+    private lateinit var tvContactsCountHeader: TextView
+    private lateinit var btnAddNewContactInline: TextView
+    private lateinit var lvContactsDirectory: ListView
+
+    private lateinit var llFloatingBottomBar: LinearLayout
+    private lateinit var llCallModePill: LinearLayout
+    private lateinit var btnModeHistory: ImageView
+    private lateinit var btnModeContacts: ImageView
+    private lateinit var btnModeFavorites: ImageView
     private lateinit var btnDialpadFab: ImageView
 
     private lateinit var tabCalls: TextView
@@ -119,6 +136,17 @@ class MainActivity : AppCompatActivity() {
         llFrequentContacts = findViewById(R.id.llFrequentContacts)
         svMainContent = findViewById(R.id.svMainContent)
         llMainList = findViewById(R.id.llMainList)
+
+        llContactsDirectoryContainer = findViewById(R.id.llContactsDirectoryContainer)
+        tvContactsCountHeader = findViewById(R.id.tvContactsCountHeader)
+        btnAddNewContactInline = findViewById(R.id.btnAddNewContactInline)
+        lvContactsDirectory = findViewById(R.id.lvContactsDirectory)
+
+        llFloatingBottomBar = findViewById(R.id.llFloatingBottomBar)
+        llCallModePill = findViewById(R.id.llCallModePill)
+        btnModeHistory = findViewById(R.id.btnModeHistory)
+        btnModeContacts = findViewById(R.id.btnModeContacts)
+        btnModeFavorites = findViewById(R.id.btnModeFavorites)
         btnDialpadFab = findViewById(R.id.btnDialpadFab)
 
         tabCalls = findViewById(R.id.tabCalls)
@@ -129,6 +157,13 @@ class MainActivity : AppCompatActivity() {
         etSearch.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1A1E24"), 23)
         btnQuickAction.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 14)
         btnDialpadFab.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 18)
+        llCallModePill.background = UiHelpers.makeRoundedDrawable(
+            this,
+            Color.parseColor("#1A1F29"),
+            28,
+            Color.parseColor("#2A3242")
+        )
+        btnAddNewContactInline.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1A2B44"), 16)
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -142,6 +177,22 @@ class MainActivity : AppCompatActivity() {
         btnQuickAction.setOnClickListener { showQuickActionMenu() }
         btnDialpadFab.setOnClickListener {
             DialpadSheet.show(this) { refreshCurrentTab() }
+        }
+        btnAddNewContactInline.setOnClickListener {
+            DialpadSheet.showSaveContactDialog(this) { refreshCurrentTab() }
+        }
+
+        btnModeHistory.setOnClickListener {
+            callSubMode = CallSubMode.HISTORY
+            renderCallsTab()
+        }
+        btnModeContacts.setOnClickListener {
+            callSubMode = CallSubMode.CONTACTS
+            renderCallsTab()
+        }
+        btnModeFavorites.setOnClickListener {
+            callSubMode = CallSubMode.FAVORITES
+            renderCallsTab()
         }
 
         tabCalls.setOnClickListener { switchTab(ActiveTab.CALLS) }
@@ -275,9 +326,16 @@ class MainActivity : AppCompatActivity() {
         tabGroups.setTextColor(if (tab == ActiveTab.GROUPS) activeColor else inactiveColor)
         tabSecurity.setTextColor(if (tab == ActiveTab.SECURITY) activeColor else inactiveColor)
 
-        hsvFilters.visibility = if (tab == ActiveTab.CALLS) View.VISIBLE else View.GONE
-        hsvFrequent.visibility = if (tab == ActiveTab.CALLS) View.VISIBLE else View.GONE
-        btnDialpadFab.visibility = if (tab == ActiveTab.CALLS || tab == ActiveTab.MESSAGES) View.VISIBLE else View.GONE
+        llFloatingBottomBar.visibility =
+            if (tab == ActiveTab.CALLS || tab == ActiveTab.MESSAGES) View.VISIBLE else View.GONE
+        llCallModePill.visibility = if (tab == ActiveTab.CALLS) View.VISIBLE else View.GONE
+
+        if (tab != ActiveTab.CALLS) {
+            hsvFilters.visibility = View.GONE
+            hsvFrequent.visibility = View.GONE
+            llContactsDirectoryContainer.visibility = View.GONE
+            svMainContent.visibility = View.VISIBLE
+        }
 
         refreshCurrentTab()
     }
@@ -291,15 +349,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateCallModePillHighlight() {
+        fun styleBtn(btn: ImageView, active: Boolean) {
+            btn.background = if (active) {
+                UiHelpers.makeRoundedDrawable(this, Color.parseColor("#2B3548"), 21)
+            } else {
+                null
+            }
+            btn.setColorFilter(if (active) Color.WHITE else Color.parseColor("#8A94A6"))
+        }
+        styleBtn(btnModeHistory, callSubMode == CallSubMode.HISTORY)
+        styleBtn(btnModeContacts, callSubMode == CallSubMode.CONTACTS)
+        styleBtn(btnModeFavorites, callSubMode == CallSubMode.FAVORITES)
+    }
+
     private fun renderCallsTab() {
+        updateCallModePillHighlight()
+
+        if (callSubMode == CallSubMode.CONTACTS || callSubMode == CallSubMode.FAVORITES) {
+            hsvFilters.visibility = View.GONE
+            hsvFrequent.visibility = View.GONE
+            svMainContent.visibility = View.GONE
+            llContactsDirectoryContainer.visibility = View.VISIBLE
+            renderFullContactsDirectory(favoritesOnly = (callSubMode == CallSubMode.FAVORITES))
+            return
+        }
+
+        llContactsDirectoryContainer.visibility = View.GONE
+        svMainContent.visibility = View.VISIBLE
+        hsvFilters.visibility = View.VISIBLE
+
         renderCallFilters()
         renderFrequentContacts()
         llMainList.removeAllViews()
-
-        if (callFilter == FILTER_GMAIL_CONTACTS) {
-            renderGmailContactsList()
-            return
-        }
 
         val allLogs = ContactAndCallStore.getCallLogs(this, callFilter)
         val filtered = if (searchQuery.isBlank()) {
@@ -312,17 +394,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (searchQuery.isNotBlank()) {
-            val matchedContacts = ContactAndCallStore.getSyncedContacts(this, searchQuery).take(8)
+            val matchedContacts = ContactAndCallStore.getAllContacts(this, searchQuery).take(8)
             if (matchedContacts.isNotEmpty()) {
                 val tvHeader = TextView(this).apply {
-                    text = "Synced Contacts"
+                    text = "Matching Contacts"
                     setTextColor(Color.parseColor("#4FC3F7"))
                     textSize = 13f
                     setPadding(0, UiHelpers.dp(this@MainActivity, 6), 0, UiHelpers.dp(this@MainActivity, 8))
                 }
                 llMainList.addView(tvHeader)
                 for (entry in matchedContacts) {
-                    llMainList.addView(createContactRow(entry))
+                    llMainList.addView(createContactRowView(entry))
                 }
             }
         }
@@ -330,7 +412,7 @@ class MainActivity : AppCompatActivity() {
         if (filtered.isEmpty()) {
             if (searchQuery.isBlank()) {
                 addEmptyMessage(
-                    "No call records shown.\nIf this is your first launch, tap Security > Allow permissions & Default SMS."
+                    "No call history shown yet.\nTap the Contacts icon below to browse your full contact list."
                 )
             }
             return
@@ -433,36 +515,87 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderGmailContactsList() {
+    private fun renderFullContactsDirectory(favoritesOnly: Boolean) {
+        val contacts = ContactAndCallStore.getAllContacts(this, searchQuery, starredOnly = favoritesOnly)
         val gmail = ContactAndCallStore.getLinkedGmail(this)
-        if (gmail.isNotBlank()) {
-            val banner = TextView(this).apply {
-                text = "Synced with Gmail: $gmail"
-                setTextColor(Color.parseColor("#4FC3F7"))
-                textSize = 12f
-                setPadding(0, UiHelpers.dp(this@MainActivity, 4), 0, UiHelpers.dp(this@MainActivity, 10))
-            }
-            llMainList.addView(banner)
-        } else {
-            llMainList.addView(
-                createDarkButton("Link Gmail Account for Cloud Contacts", "#1D6BFF") {
-                    launchGmailAccountPicker()
-                }
-            )
+
+        tvContactsCountHeader.text = when {
+            favoritesOnly -> "Favorite Contacts (${contacts.size})"
+            gmail.isNotBlank() -> "All Contacts (${contacts.size}) • $gmail"
+            else -> "All Contacts (${contacts.size})"
         }
 
-        val contacts = ContactAndCallStore.getSyncedContacts(this, searchQuery, preferLinkedGmailOnly = false)
-        if (contacts.isEmpty()) {
-            addEmptyMessage("No contacts found yet. Tap '+' at the top right to save a contact to your Gmail.")
+        val rows = mutableListOf<DirectoryRow>()
+        var lastLetter = ""
+        for (entry in contacts) {
+            val firstChar = entry.name.trim().firstOrNull()?.uppercaseChar()
+            val letter = if (firstChar != null && firstChar.isLetter()) firstChar.toString() else "#"
+            if (letter != lastLetter) {
+                lastLetter = letter
+                rows.add(DirectoryRow.LetterHeader(letter))
+            }
+            rows.add(DirectoryRow.ContactItem(entry))
+        }
+
+        if (rows.isEmpty()) {
+            lvContactsDirectory.adapter = object : BaseAdapter() {
+                override fun getCount(): Int = 1
+                override fun getItem(position: Int): Any = ""
+                override fun getItemId(position: Int): Long = 0L
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    return TextView(this@MainActivity).apply {
+                        text = if (favoritesOnly) {
+                            "No starred favorite contacts yet.\nStar a contact in Google Contacts or tap the middle Contacts icon to view all contacts."
+                        } else {
+                            "No contacts found.\nTap '+ New Contact' above to save one directly to your Gmail."
+                        }
+                        setTextColor(Color.parseColor("#8A94A6"))
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        setPadding(
+                            UiHelpers.dp(this@MainActivity, 20),
+                            UiHelpers.dp(this@MainActivity, 44),
+                            UiHelpers.dp(this@MainActivity, 20),
+                            0
+                        )
+                    }
+                }
+            }
             return
         }
 
-        for (entry in contacts) {
-            llMainList.addView(createContactRow(entry))
+        lvContactsDirectory.adapter = object : BaseAdapter() {
+            override fun getCount(): Int = rows.size
+            override fun getItem(position: Int): DirectoryRow = rows[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getViewTypeCount(): Int = 2
+            override fun getItemViewType(position: Int): Int =
+                if (rows[position] is DirectoryRow.LetterHeader) 0 else 1
+
+            override fun isEnabled(position: Int): Boolean = rows[position] is DirectoryRow.ContactItem
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                return when (val item = rows[position]) {
+                    is DirectoryRow.LetterHeader -> {
+                        TextView(this@MainActivity).apply {
+                            text = item.letter
+                            setTextColor(Color.parseColor("#4FC3F7"))
+                            textSize = 13f
+                            setPadding(
+                                UiHelpers.dp(this@MainActivity, 4),
+                                UiHelpers.dp(this@MainActivity, 12),
+                                0,
+                                UiHelpers.dp(this@MainActivity, 4)
+                            )
+                        }
+                    }
+                    is DirectoryRow.ContactItem -> createContactRowView(item.entry)
+                }
+            }
         }
     }
 
-    private fun createContactRow(entry: ContactEntry): LinearLayout {
+    private fun createContactRowView(entry: ContactEntry): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -492,20 +625,45 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvName = TextView(this).apply {
-            text = entry.name
+            text = if (entry.isStarred) "${entry.name} ★" else entry.name
             setTextColor(Color.WHITE)
             textSize = 15f
             isSingleLine = true
         }
-        val accountTag = if (!entry.accountName.isNullOrBlank()) "  •  ${entry.accountName}" else ""
         val tvSub = TextView(this).apply {
-            text = "${entry.number}$accountTag"
+            text = entry.number
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 12f
             isSingleLine = true
         }
         info.addView(tvName)
         info.addView(tvSub)
+
+        val btnMsg = TextView(this).apply {
+            text = "Msg"
+            setTextColor(Color.parseColor("#90CAF9"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(
+                this@MainActivity,
+                Color.parseColor("#142236"),
+                16,
+                Color.parseColor("#243A59")
+            )
+            setPadding(
+                UiHelpers.dp(this@MainActivity, 11),
+                UiHelpers.dp(this@MainActivity, 7),
+                UiHelpers.dp(this@MainActivity, 11),
+                UiHelpers.dp(this@MainActivity, 7)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = UiHelpers.dp(this@MainActivity, 6)
+            }
+            setOnClickListener { openChat(entry.number, entry.name) }
+        }
 
         val btnCall = TextView(this).apply {
             text = "Call"
@@ -529,6 +687,7 @@ class MainActivity : AppCompatActivity() {
 
         row.addView(avatar)
         row.addView(info)
+        row.addView(btnMsg)
         row.addView(btnCall)
         return row
     }
@@ -539,8 +698,7 @@ class MainActivity : AppCompatActivity() {
             Pair("All", null),
             Pair("Missed", CallLog.Calls.MISSED_TYPE),
             Pair("Incoming", CallLog.Calls.INCOMING_TYPE),
-            Pair("Outgoing", CallLog.Calls.OUTGOING_TYPE),
-            Pair("Gmail Contacts", FILTER_GMAIL_CONTACTS)
+            Pair("Outgoing", CallLog.Calls.OUTGOING_TYPE)
         )
         for ((label, filterVal) in pills) {
             val selected = (callFilter == filterVal)
@@ -576,10 +734,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderFrequentContacts() {
         llFrequentContacts.removeAllViews()
-        if (callFilter == FILTER_GMAIL_CONTACTS) {
-            hsvFrequent.visibility = View.GONE
-            return
-        }
         val freq = ContactAndCallStore.getFrequentContacts(this, 8)
         if (freq.isEmpty()) {
             hsvFrequent.visibility = View.GONE
@@ -835,7 +989,7 @@ class MainActivity : AppCompatActivity() {
 
         val groups = MessageStore.getGroups(this)
         if (groups.isEmpty()) {
-            addEmptyMessage("No monthly scheduled groups yet.\nCreate a group to send individual automated SMS messages every 30 days.")
+            addEmptyMessage("No monthly scheduled groups yet.\nTap the button above to create a group and tick contacts directly from your contact list.")
             return
         }
 
@@ -862,9 +1016,18 @@ class MainActivity : AppCompatActivity() {
             }
 
             val tvTitle = TextView(this).apply {
-                text = "${group.name}  (${group.recipients.size} recipients)"
+                text = "${group.name}  (${group.recipients.size} contacts)"
                 setTextColor(Color.WHITE)
                 textSize = 16f
+            }
+            val memberPreview = group.recipients.take(4)
+                .joinToString(", ") { ContactAndCallStore.resolveContactName(this, it) }
+            val extra = if (group.recipients.size > 4) " +${group.recipients.size - 4} more" else ""
+            val tvMembers = TextView(this).apply {
+                text = "$memberPreview$extra"
+                setTextColor(Color.parseColor("#4FC3F7"))
+                textSize = 12f
+                setPadding(0, UiHelpers.dp(this@MainActivity, 4), 0, 0)
             }
             val tvBody = TextView(this).apply {
                 text = group.messageTemplate
@@ -873,16 +1036,197 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, UiHelpers.dp(this@MainActivity, 6), 0, UiHelpers.dp(this@MainActivity, 6))
             }
             val tvHint = TextView(this).apply {
-                text = "Auto-sends monthly  •  Tap to Send Now, Edit, or Delete"
-                setTextColor(Color.parseColor("#4FC3F7"))
+                text = "Auto-sends monthly  •  Tap to Send Now, Add/Remove Contacts, Edit, or Delete"
+                setTextColor(Color.parseColor("#8A94A6"))
                 textSize = 11f
             }
 
             card.addView(tvTitle)
+            card.addView(tvMembers)
             card.addView(tvBody)
             card.addView(tvHint)
             llMainList.addView(card)
         }
+    }
+
+    private fun showCreateGroupDialog() {
+        val selectedNumbers = mutableListOf<String>()
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = UiHelpers.dp(this@MainActivity, 18)
+            setPadding(pad, pad, pad, UiHelpers.dp(this@MainActivity, 8))
+        }
+
+        val etName = EditText(this).apply {
+            hint = "Group Name (e.g. Monthly Clients)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8A94A6"))
+            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#1A1F29"), 12)
+            val p = UiHelpers.dp(this@MainActivity, 12)
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiHelpers.dp(this@MainActivity, 12)
+            }
+        }
+
+        val btnPickContacts = TextView(this).apply {
+            text = "+ Add Contacts from List (0 selected)"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(
+                this@MainActivity,
+                Color.parseColor("#142942"),
+                12,
+                Color.parseColor("#1D6BFF")
+            )
+            val p = UiHelpers.dp(this@MainActivity, 12)
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiHelpers.dp(this@MainActivity, 6)
+            }
+        }
+
+        val tvSelectedSummary = TextView(this).apply {
+            text = "Tap above to open your full contact list, search, and tick contacts one by one."
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiHelpers.dp(this@MainActivity, 12)
+            }
+        }
+
+        val etTemplate = EditText(this).apply {
+            hint = "Monthly message text"
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8A94A6"))
+            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#1A1F29"), 12)
+            val p = UiHelpers.dp(this@MainActivity, 12)
+            setPadding(p, p, p, p)
+        }
+
+        btnPickContacts.setOnClickListener {
+            ContactPickerSheet.showMultiSelect(
+                activity = this,
+                title = "Add Contacts to Group",
+                preselectedNumbers = selectedNumbers
+            ) { picked ->
+                selectedNumbers.clear()
+                selectedNumbers.addAll(picked)
+                btnPickContacts.text = "Edit Selected Contacts (${selectedNumbers.size} selected)"
+                val names = selectedNumbers.take(5).joinToString(", ") {
+                    ContactAndCallStore.resolveContactName(this, it)
+                }
+                val more = if (selectedNumbers.size > 5) " +${selectedNumbers.size - 5} more" else ""
+                tvSelectedSummary.text = "Selected: $names$more"
+                tvSelectedSummary.setTextColor(Color.parseColor("#4FC3F7"))
+            }
+        }
+
+        layout.addView(etName)
+        layout.addView(btnPickContacts)
+        layout.addView(tvSelectedSummary)
+        layout.addView(etTemplate)
+
+        AlertDialog.Builder(this)
+            .setTitle("New Monthly SMS Group")
+            .setView(layout)
+            .setPositiveButton("Save Group") { _, _ ->
+                val name = etName.text.toString().trim()
+                val template = etTemplate.text.toString().trim()
+                if (name.isBlank() || selectedNumbers.isEmpty() || template.isBlank()) {
+                    Toast.makeText(
+                        this,
+                        "Enter a group name, select at least 1 contact, and write the message",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
+                val groups = MessageStore.getGroups(this)
+                groups.add(
+                    SmsGroup(
+                        id = UUID.randomUUID().toString(),
+                        name = name,
+                        messageTemplate = template,
+                        recipients = selectedNumbers.toMutableList(),
+                        monthlyEnabled = true
+                    )
+                )
+                MessageStore.saveGroups(this, groups)
+                scheduleMonthlyGroupsWorker()
+                Toast.makeText(this, "Group '$name' saved (${selectedNumbers.size} contacts)", Toast.LENGTH_SHORT).show()
+                if (activeTab == ActiveTab.GROUPS) renderGroupsTab()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showGroupActionsDialog(groups: MutableList<SmsGroup>, index: Int) {
+        val group = groups[index]
+        val actions = arrayOf(
+            "Send Group Message Now",
+            "Add / Remove Contacts (Checklist)",
+            "Edit Message Text",
+            "Delete Group"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(group.name)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> {
+                        val req = OneTimeWorkRequestBuilder<GroupSchedulerWorker>()
+                            .setInputData(workDataOf("group_id" to group.id))
+                            .build()
+                        WorkManager.getInstance(this).enqueue(req)
+                        Toast.makeText(this, "Sending to ${group.recipients.size} recipients...", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> {
+                        ContactPickerSheet.showMultiSelect(
+                            activity = this,
+                            title = "Contacts in ${group.name}",
+                            preselectedNumbers = group.recipients
+                        ) { picked ->
+                            group.recipients.clear()
+                            group.recipients.addAll(picked)
+                            MessageStore.saveGroups(this, groups)
+                            Toast.makeText(this, "Updated ${group.name} (${picked.size} contacts)", Toast.LENGTH_SHORT).show()
+                            renderGroupsTab()
+                        }
+                    }
+                    2 -> {
+                        val etMsg = EditText(this).apply { setText(group.messageTemplate) }
+                        AlertDialog.Builder(this)
+                            .setTitle("Edit Monthly Message")
+                            .setView(etMsg)
+                            .setPositiveButton("Update") { _, _ ->
+                                groups[index] = group.copy(messageTemplate = etMsg.text.toString().trim())
+                                MessageStore.saveGroups(this, groups)
+                                renderGroupsTab()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    3 -> {
+                        groups.removeAt(index)
+                        MessageStore.saveGroups(this, groups)
+                        renderGroupsTab()
+                        Toast.makeText(this, "Group deleted", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
     }
 
     private fun renderSecurityTab() {
@@ -1190,94 +1534,6 @@ class MainActivity : AppCompatActivity() {
                 if (activeTab == ActiveTab.SECURITY) renderSecurityTab()
             }
             .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showCreateGroupDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 20, 40, 10)
-        }
-        val etName = EditText(this).apply { hint = "Group Name (e.g. Monthly Clients)" }
-        val etNumbers = EditText(this).apply { hint = "Numbers separated by commas" }
-        val etTemplate = EditText(this).apply { hint = "Monthly message text" }
-        layout.addView(etName)
-        layout.addView(etNumbers)
-        layout.addView(etTemplate)
-
-        AlertDialog.Builder(this)
-            .setTitle("New Monthly SMS Group")
-            .setView(layout)
-            .setPositiveButton("Save Group") { _, _ ->
-                val name = etName.text.toString().trim()
-                val nums = etNumbers.text.toString().split(",").map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
-                val template = etTemplate.text.toString().trim()
-                if (name.isBlank() || nums.isEmpty() || template.isBlank()) {
-                    Toast.makeText(this, "Fill in all fields", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val groups = MessageStore.getGroups(this)
-                groups.add(SmsGroup(UUID.randomUUID().toString(), name, template, nums, true))
-                MessageStore.saveGroups(this, groups)
-                scheduleMonthlyGroupsWorker()
-                Toast.makeText(this, "Group '$name' saved", Toast.LENGTH_SHORT).show()
-                if (activeTab == ActiveTab.GROUPS) renderGroupsTab()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showGroupActionsDialog(groups: MutableList<SmsGroup>, index: Int) {
-        val group = groups[index]
-        val actions = arrayOf("Send Group Message Now", "Edit Recipients", "Edit Message Text", "Delete Group")
-        AlertDialog.Builder(this)
-            .setTitle(group.name)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> {
-                        val req = OneTimeWorkRequestBuilder<GroupSchedulerWorker>()
-                            .setInputData(workDataOf("group_id" to group.id))
-                            .build()
-                        WorkManager.getInstance(this).enqueue(req)
-                        Toast.makeText(this, "Sending to ${group.recipients.size} recipients...", Toast.LENGTH_SHORT).show()
-                    }
-                    1 -> {
-                        val etNums = EditText(this).apply { setText(group.recipients.joinToString(", ")) }
-                        AlertDialog.Builder(this)
-                            .setTitle("Edit Recipients (comma-separated)")
-                            .setView(etNums)
-                            .setPositiveButton("Update") { _, _ ->
-                                group.recipients.clear()
-                                group.recipients.addAll(
-                                    etNums.text.toString().split(",").map { it.trim() }.filter { it.isNotBlank() }
-                                )
-                                MessageStore.saveGroups(this, groups)
-                                renderGroupsTab()
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    }
-                    2 -> {
-                        val etMsg = EditText(this).apply { setText(group.messageTemplate) }
-                        AlertDialog.Builder(this)
-                            .setTitle("Edit Monthly Message")
-                            .setView(etMsg)
-                            .setPositiveButton("Update") { _, _ ->
-                                groups[index] = group.copy(messageTemplate = etMsg.text.toString().trim())
-                                MessageStore.saveGroups(this, groups)
-                                renderGroupsTab()
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    }
-                    3 -> {
-                        groups.removeAt(index)
-                        MessageStore.saveGroups(this, groups)
-                        renderGroupsTab()
-                        Toast.makeText(this, "Group deleted", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
             .show()
     }
 
