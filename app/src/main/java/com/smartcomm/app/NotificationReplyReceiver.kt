@@ -35,7 +35,7 @@ class NotificationReplyReceiver : BroadcastReceiver() {
                 recipient = sender,
                 text = replyText,
                 quotedText = null,
-                imageUri = null,
+                attachmentUri = null,
                 existingMsgId = null,
                 subscriptionId = receivedSubId
             )
