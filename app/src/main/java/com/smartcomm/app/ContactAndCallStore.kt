@@ -15,7 +15,8 @@ data class CallRecord(
     val name: String,
     val type: Int,
     val date: Long,
-    val durationSec: Long
+    val durationSec: Long,
+    val id: Long = -1L
 )
 
 data class ContactThread(
@@ -35,6 +36,7 @@ data class ContactEntry(
 
 object ContactAndCallStore {
     private const val PREFS_ACCOUNT = "smartcomm_account_prefs"
+    private const val PREFS_HIDDEN_CALLS = "smartcomm_hidden_calls"
 
     fun saveLinkedGmail(context: Context, email: String): Boolean {
         val encrypted = SecurityVault.encryptStrict(email.trim()) ?: return false
@@ -259,15 +261,54 @@ object ContactAndCallStore {
         }
     }
 
+    private fun callHiddenKey(rec: CallRecord): String =
+        "${rec.id}_${normalizeNumber(rec.number)}_${rec.date}_${rec.type}"
+
+    private fun getHiddenCallKeys(context: Context): MutableSet<String> {
+        val raw = context.getSharedPreferences(PREFS_HIDDEN_CALLS, Context.MODE_PRIVATE)
+            .getStringSet("hidden", emptySet()) ?: emptySet()
+        return raw.toMutableSet()
+    }
+
+    // Deletes a single call event by system _ID; also records a local hide key if WRITE_CALL_LOG is unavailable
+    fun deleteSingleCallRecord(context: Context, record: CallRecord): Boolean {
+        var systemDeleted = false
+        if (record.id > 0L &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALL_LOG)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                val rows = context.contentResolver.delete(
+                    CallLog.Calls.CONTENT_URI,
+                    "${CallLog.Calls._ID} = ?",
+                    arrayOf(record.id.toString())
+                )
+                systemDeleted = rows > 0
+            } catch (_: Exception) {
+                systemDeleted = false
+            }
+        }
+
+        if (!systemDeleted) {
+            val hidden = getHiddenCallKeys(context)
+            hidden.add(callHiddenKey(record))
+            context.getSharedPreferences(PREFS_HIDDEN_CALLS, Context.MODE_PRIVATE)
+                .edit().putStringSet("hidden", hidden).apply()
+        }
+        return systemDeleted
+    }
+
     fun getCallLogs(context: Context, filterType: Int? = null): List<CallRecord> {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG)
             != PackageManager.PERMISSION_GRANTED
         ) {
             return emptyList()
         }
+        val hiddenKeys = getHiddenCallKeys(context)
         val list = mutableListOf<CallRecord>()
         try {
             val projection = arrayOf(
+                CallLog.Calls._ID,
                 CallLog.Calls.NUMBER,
                 CallLog.Calls.CACHED_NAME,
                 CallLog.Calls.TYPE,
@@ -282,15 +323,18 @@ object ContactAndCallStore {
                 "${CallLog.Calls.DATE} DESC"
             )?.use { cursor ->
                 var count = 0
-                while (cursor.moveToNext() && count < 150) {
-                    val num = cursor.getString(0) ?: continue
-                    val cached = cursor.getString(1)
-                    val type = cursor.getInt(2)
-                    val date = cursor.getLong(3)
-                    val dur = cursor.getLong(4)
+                while (cursor.moveToNext() && count < 200) {
+                    val id = cursor.getLong(0)
+                    val num = cursor.getString(1) ?: continue
+                    val cached = cursor.getString(2)
+                    val type = cursor.getInt(3)
+                    val date = cursor.getLong(4)
+                    val dur = cursor.getLong(5)
                     if (filterType != null && type != filterType) continue
                     val resolved = if (!cached.isNullOrBlank()) cached else resolveContactName(context, num)
-                    list.add(CallRecord(num, resolved, type, date, dur))
+                    val record = CallRecord(num, resolved, type, date, dur, id)
+                    if (hiddenKeys.contains(callHiddenKey(record))) continue
+                    list.add(record)
                     count++
                 }
             }
