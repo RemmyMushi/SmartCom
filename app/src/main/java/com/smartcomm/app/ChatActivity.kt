@@ -939,7 +939,7 @@ class ChatActivity : AppCompatActivity() {
 
             if (!msg.isIncoming && msg.status == MessageStatus.QUEUED_RETRY) {
                 val retryNote = if (media != null && !MediaRelayHelper.isRelayConfigured(this)) {
-                    "Waiting for Media Data Relay (*#*#4451#*#*)"
+                    "Waiting for data connection to send media"
                 } else {
                     "Waiting for network • Retrying every 5 mins until sent"
                 }

@@ -46,6 +46,9 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          MEDIA_RELAY_URL: ${{ secrets.MEDIA_RELAY_URL }}
+          MEDIA_RELAY_KEY: ${{ secrets.MEDIA_RELAY_KEY }}
+          OWNER_GMAIL: ${{ secrets.OWNER_GMAIL }}
         run: gradle assembleRelease --no-daemon --max-workers=2
 
       - name: Scrub Release Keystore
@@ -75,5 +78,5 @@ jobs:
               app/build/outputs/apk/release/SmartComm.apk \
               app/build/outputs/apk/release/SmartComm.apk.sha256 \
               --title "SmartComm $TAG" \
-              --notes "Verified SmartComm $TAG release with hardened R8 obfuscation and mandatory SHA-256 integrity."
+              --notes "Verified SmartComm $TAG release with global media relay, owner-locked diagnostics, and hardened R8 obfuscation."
           fi

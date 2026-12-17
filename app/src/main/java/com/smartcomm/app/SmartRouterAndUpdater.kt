@@ -396,7 +396,7 @@ object SmartRouter {
     ) {
         Thread {
             if (!MediaRelayHelper.isRelayConfigured(context)) {
-                postToast(context, "Attached in chat. Dial *#*#4451#*#* to configure Media Data Relay for sending over data.")
+                postToast(context, "Attachment saved locally — waiting for media service.")
                 notifyUi(context)
                 return@Thread
             }
@@ -640,7 +640,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.5.0"
+    const val CURRENT_VERSION = "2.5.1"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {

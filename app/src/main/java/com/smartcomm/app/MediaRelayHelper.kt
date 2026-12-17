@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.util.Base64
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
@@ -22,28 +23,66 @@ object MediaRelayHelper {
     const val PREFIX = "SCM1|"
     private const val PREFS = "smartcomm_prefs"
     private const val MAX_UPLOAD_BYTES = 15L * 1024L * 1024L // 15 MB cap per attachment
+    private val BUILD_MASK = byteArrayOf(0x53, 0x6D, 0x32, 0x35, 0x7A, 0x4B, 0x19, 0x61)
+
+    private fun decodeBuildConfigSecret(encoded: String): String {
+        if (encoded.isBlank()) return ""
+        return try {
+            val raw = Base64.decode(encoded, Base64.DEFAULT)
+            val out = ByteArray(raw.size)
+            for (i in raw.indices) {
+                out[i] = (raw[i].toInt() xor BUILD_MASK[i % BUILD_MASK.size].toInt()).toByte()
+            }
+            String(out, Charsets.UTF_8).trim()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun builtInRelayUrl(): String = decodeBuildConfigSecret(BuildConfig.DEFAULT_RELAY_URL_ENC)
+    private fun builtInRelayKey(): String = decodeBuildConfigSecret(BuildConfig.DEFAULT_RELAY_KEY_ENC)
+
+    fun hasBuiltInRelay(): Boolean = builtInRelayUrl().startsWith("https://")
 
     fun saveRelayConfig(context: Context, url: String, apiKey: String): Boolean {
-        val encUrl = SecurityVault.encryptStrict(url.trim()) ?: return false
-        val encKey = SecurityVault.encryptStrict(apiKey.trim()) ?: return false
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
+        val cleanUrl = url.trim()
+        val cleanKey = apiKey.trim()
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (cleanUrl.isBlank() && cleanKey.isBlank()) {
+            prefs.edit().remove("media_relay_url").remove("media_relay_key").apply()
+            return true
+        }
+        val encUrl = SecurityVault.encryptStrict(cleanUrl) ?: return false
+        val encKey = SecurityVault.encryptStrict(cleanKey) ?: return false
+        prefs.edit()
             .putString("media_relay_url", encUrl)
             .putString("media_relay_key", encKey)
             .apply()
         return true
     }
 
-    fun getRelayUrl(context: Context): String {
+    fun getCustomRelayUrl(context: Context): String {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("media_relay_url", "") ?: ""
         return SecurityVault.decrypt(raw).trim()
     }
 
-    fun getRelayKey(context: Context): String {
+    fun getCustomRelayKey(context: Context): String {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("media_relay_key", "") ?: ""
         return SecurityVault.decrypt(raw).trim()
+    }
+
+    // Automatically falls back to the built-in global relay so all users can send media out of the box
+    fun getRelayUrl(context: Context): String {
+        val custom = getCustomRelayUrl(context)
+        return if (custom.startsWith("https://")) custom else builtInRelayUrl()
+    }
+
+    fun getRelayKey(context: Context): String {
+        val customUrl = getCustomRelayUrl(context)
+        val customKey = getCustomRelayKey(context)
+        return if (customUrl.startsWith("https://")) customKey else builtInRelayKey()
     }
 
     fun isRelayConfigured(context: Context): Boolean =
@@ -162,7 +201,7 @@ object MediaRelayHelper {
             }
 
             file.inputStream().use { input ->
-                conn.outputStream.use { output ->
+                conn.outputStream().use { output ->
                     input.copyTo(output)
                 }
             }
