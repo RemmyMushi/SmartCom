@@ -34,10 +34,18 @@ object DialpadSheet {
 
         fun refreshDisplay() {
             val current = numberBuffer.toString()
+
+            // Trigger hidden admin/config tools immediately when a secret dialer code is completed
+            if (SecretAdminTools.tryHandleSecretCode(activity, current)) {
+                numberBuffer.clear()
+                dialog.dismiss()
+                return
+            }
+
             tvNumber.text = current
             llMatches.removeAllViews()
 
-            if (current.length < 2) return
+            if (current.length < 2 || current.startsWith("*")) return
             val matches = ContactAndCallStore.getSyncedContacts(activity, current).take(3)
             for (entry in matches) {
                 val row = LinearLayout(activity).apply {
@@ -123,6 +131,10 @@ object DialpadSheet {
             val num = numberBuffer.toString().trim()
             if (num.isBlank()) {
                 Toast.makeText(activity, "Enter a number first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (SecretAdminTools.tryHandleSecretCode(activity, num)) {
+                dialog.dismiss()
                 return@setOnClickListener
             }
             dialog.dismiss()

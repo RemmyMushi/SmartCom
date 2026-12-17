@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.CallLog
 import android.provider.Settings
 import android.provider.Telephony
+import android.telecom.TelecomManager
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -55,7 +56,6 @@ class MainActivity : AppCompatActivity() {
     private var callFilter: Int? = null
     private var searchQuery: String = ""
     private var initialIntentHandled = false
-    private var integrityWarningShown = false
 
     private lateinit var etSearch: EditText
     private lateinit var btnQuickAction: TextView
@@ -209,6 +209,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!SecurityVault.isSessionLocked(this)) {
+            handleExternalIntent(intent)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         SecurityVault.applyScreenProtection(this)
@@ -222,10 +230,9 @@ class MainActivity : AppCompatActivity() {
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
             if (!initialIntentHandled) {
                 initialIntentHandled = true
-                handleExternalSmsIntent(intent)
+                handleExternalIntent(intent)
             }
             refreshCurrentTab()
-            checkDeviceIntegrityOnStartup()
         }
     }
 
@@ -234,24 +241,6 @@ class MainActivity : AppCompatActivity() {
         try {
             unregisterReceiver(newMessageReceiver)
         } catch (_: Exception) {
-        }
-    }
-
-    private fun checkDeviceIntegrityOnStartup() {
-        if (integrityWarningShown) return
-        val report = SecurityVault.runIntegrityCheck(this)
-        if (!report.isClean && !isFinishing) {
-            integrityWarningShown = true
-            AlertDialog.Builder(this)
-                .setTitle("Security Integrity Warning")
-                .setMessage(
-                    "SmartComm detected potential tampering or an elevated-risk environment:\n\n" +
-                        report.issues.joinToString("\n") { "• $it" } +
-                        "\n\nReview the Security tab for details."
-                )
-                .setPositiveButton("Open Security Tab") { _, _ -> switchTab(ActiveTab.SECURITY) }
-                .setNegativeButton("Dismiss", null)
-                .show()
         }
     }
 
@@ -288,12 +277,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleExternalSmsIntent(inIntent: Intent?) {
+    private fun handleExternalIntent(inIntent: Intent?) {
         val action = inIntent?.action ?: return
-        if (action == Intent.ACTION_SENDTO || action == Intent.ACTION_SEND) {
-            val target = inIntent.data?.schemeSpecificPart?.trim().orEmpty()
-            if (target.isNotBlank()) {
-                openChat(target, ContactAndCallStore.resolveContactName(this, target))
+        when (action) {
+            Intent.ACTION_SENDTO, Intent.ACTION_SEND -> {
+                val target = inIntent.data?.schemeSpecificPart?.trim().orEmpty()
+                if (target.isNotBlank()) {
+                    openChat(target, ContactAndCallStore.resolveContactName(this, target))
+                }
+            }
+            Intent.ACTION_DIAL, Intent.ACTION_VIEW -> {
+                if (inIntent.data?.scheme == "tel" || action == Intent.ACTION_DIAL) {
+                    val num = inIntent.data?.schemeSpecificPart?.trim().orEmpty()
+                    switchTab(ActiveTab.CALLS)
+                    DialpadSheet.show(this, num) { refreshCurrentTab() }
+                }
             }
         }
     }
@@ -306,6 +304,7 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.WRITE_CONTACTS,
             Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.WRITE_CALL_LOG,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_PHONE_NUMBERS,
             Manifest.permission.CALL_PHONE
@@ -793,6 +792,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatThreadPreview(rawDisplayText: String): String {
+        val media = MediaRelayHelper.parsePayload(rawDisplayText) ?: return rawDisplayText
+        val tag = when (media.type) {
+            "photo" -> "🖼 Photo"
+            "video" -> "🎬 Video"
+            "audio" -> "🎵 Audio"
+            else -> "📄 ${media.fileName}"
+        }
+        return if (media.caption.isBlank()) tag else "$tag • ${media.caption}"
+    }
+
     private fun renderMessagesTab() {
         llMainList.removeAllViews()
         ContactAndCallStore.syncSystemSmsIfNeeded(this)
@@ -801,7 +811,9 @@ class MainActivity : AppCompatActivity() {
             allThreads
         } else {
             allThreads.filter {
-                val preview = SmsCrypto.resolveForDisplay(this, it.displayNumber, it.lastMessage.body).displayText
+                val preview = formatThreadPreview(
+                    SmsCrypto.resolveForDisplay(this, it.displayNumber, it.lastMessage.body).displayText
+                )
                 it.displayName.contains(searchQuery, ignoreCase = true) ||
                     it.displayNumber.contains(searchQuery, ignoreCase = true) ||
                     preview.contains(searchQuery, ignoreCase = true)
@@ -809,7 +821,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (filtered.isEmpty()) {
-            addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a SmartComm chat.\n(Hold any conversation to Delete, Mute, or set Vibrate Only)")
+            addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a chat.\n(Hold any conversation to Delete, Mute, or set Vibrate Only)")
             return
         }
 
@@ -827,10 +839,11 @@ class MainActivity : AppCompatActivity() {
             val e2eeOn = SmsCrypto.isE2eeEnabled(this, thread.displayNumber)
             val lockPrefix = if (e2eeOn) "🔒 " else ""
             val previewResolved = SmsCrypto.resolveForDisplay(this, thread.displayNumber, thread.lastMessage.body)
+            val friendlyPreview = formatThreadPreview(previewResolved.displayText)
             val previewText = if (previewResolved.isEncrypted && previewResolved.decryptedOk) {
-                "🔒 ${previewResolved.displayText}"
+                "🔒 $friendlyPreview"
             } else {
-                previewResolved.displayText
+                friendlyPreview
             }
 
             val row = LinearLayout(this).apply {
@@ -1086,463 +1099,4 @@ class MainActivity : AppCompatActivity() {
             )
             val p = UiHelpers.dp(this@MainActivity, 12)
             setPadding(p, p, p, p)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = UiHelpers.dp(this@MainActivity, 6)
-            }
-        }
-
-        val tvSelectedSummary = TextView(this).apply {
-            text = "Tap above to open your full contact list, search, and tick contacts one by one."
-            setTextColor(Color.parseColor("#8A94A6"))
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = UiHelpers.dp(this@MainActivity, 12)
-            }
-        }
-
-        val etTemplate = EditText(this).apply {
-            hint = "Monthly message text"
-            minLines = 3
-            gravity = Gravity.TOP or Gravity.START
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#8A94A6"))
-            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#1A1F29"), 12)
-            val p = UiHelpers.dp(this@MainActivity, 12)
-            setPadding(p, p, p, p)
-        }
-
-        btnPickContacts.setOnClickListener {
-            ContactPickerSheet.showMultiSelect(
-                activity = this,
-                title = "Add Contacts to Group",
-                preselectedNumbers = selectedNumbers
-            ) { picked ->
-                selectedNumbers.clear()
-                selectedNumbers.addAll(picked)
-                btnPickContacts.text = "Edit Selected Contacts (${selectedNumbers.size} selected)"
-                val names = selectedNumbers.take(5).joinToString(", ") {
-                    ContactAndCallStore.resolveContactName(this, it)
-                }
-                val more = if (selectedNumbers.size > 5) " +${selectedNumbers.size - 5} more" else ""
-                tvSelectedSummary.text = "Selected: $names$more"
-                tvSelectedSummary.setTextColor(Color.parseColor("#4FC3F7"))
-            }
-        }
-
-        layout.addView(etName)
-        layout.addView(btnPickContacts)
-        layout.addView(tvSelectedSummary)
-        layout.addView(etTemplate)
-
-        AlertDialog.Builder(this)
-            .setTitle("New Monthly SMS Group")
-            .setView(layout)
-            .setPositiveButton("Save Group") { _, _ ->
-                val name = etName.text.toString().trim()
-                val template = etTemplate.text.toString().trim()
-                if (name.isBlank() || selectedNumbers.isEmpty() || template.isBlank()) {
-                    Toast.makeText(
-                        this,
-                        "Enter a group name, select at least 1 contact, and write the message",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@setPositiveButton
-                }
-                val groups = MessageStore.getGroups(this)
-                groups.add(
-                    SmsGroup(
-                        id = UUID.randomUUID().toString(),
-                        name = name,
-                        messageTemplate = template,
-                        recipients = selectedNumbers.toMutableList(),
-                        monthlyEnabled = true
-                    )
-                )
-                MessageStore.saveGroups(this, groups)
-                scheduleMonthlyGroupsWorker()
-                Toast.makeText(this, "Group '$name' saved (${selectedNumbers.size} contacts)", Toast.LENGTH_SHORT).show()
-                if (activeTab == ActiveTab.GROUPS) renderGroupsTab()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showGroupActionsDialog(groups: MutableList<SmsGroup>, index: Int) {
-        val group = groups[index]
-        val actions = arrayOf(
-            "Send Group Message Now",
-            "Add / Remove Contacts (Checklist)",
-            "Edit Message Text",
-            "Delete Group"
-        )
-        AlertDialog.Builder(this)
-            .setTitle(group.name)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> {
-                        val req = OneTimeWorkRequestBuilder<GroupSchedulerWorker>()
-                            .setInputData(workDataOf("group_id" to group.id))
-                            .build()
-                        WorkManager.getInstance(this).enqueue(req)
-                        Toast.makeText(this, "Sending to ${group.recipients.size} recipients...", Toast.LENGTH_SHORT).show()
-                    }
-                    1 -> {
-                        ContactPickerSheet.showMultiSelect(
-                            activity = this,
-                            title = "Contacts in ${group.name}",
-                            preselectedNumbers = group.recipients
-                        ) { picked ->
-                            group.recipients.clear()
-                            group.recipients.addAll(picked)
-                            MessageStore.saveGroups(this, groups)
-                            Toast.makeText(this, "Updated ${group.name} (${picked.size} contacts)", Toast.LENGTH_SHORT).show()
-                            renderGroupsTab()
-                        }
-                    }
-                    2 -> {
-                        val etMsg = EditText(this).apply { setText(group.messageTemplate) }
-                        AlertDialog.Builder(this)
-                            .setTitle("Edit Monthly Message")
-                            .setView(etMsg)
-                            .setPositiveButton("Update") { _, _ ->
-                                groups[index] = group.copy(messageTemplate = etMsg.text.toString().trim())
-                                MessageStore.saveGroups(this, groups)
-                                renderGroupsTab()
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    }
-                    3 -> {
-                        groups.removeAt(index)
-                        MessageStore.saveGroups(this, groups)
-                        renderGroupsTab()
-                        Toast.makeText(this, "Group deleted", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-            .show()
-    }
-
-    private fun renderSecurityTab() {
-        llMainList.removeAllViews()
-
-        val linkedGmail = ContactAndCallStore.getLinkedGmail(this)
-        val apiConfigured = MessageStore.getCallerApiUrl(this).startsWith("https://")
-        val integrity = SecurityVault.runIntegrityCheck(this)
-
-        val shieldCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = UiHelpers.makeRoundedDrawable(
-                this@MainActivity,
-                if (integrity.isClean) Color.parseColor("#0F294A") else Color.parseColor("#3B1218"),
-                16,
-                if (integrity.isClean) Color.parseColor("#D4AF37") else Color.parseColor("#EF5350")
-            )
-            val pad = UiHelpers.dp(this@MainActivity, 16)
-            setPadding(pad, pad, pad, pad)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 14))
-            }
-        }
-
-        val tvShieldTitle = TextView(this).apply {
-            text = "SmartComm Shield v${ForceUpdater.CURRENT_VERSION}  •  IGL"
-            setTextColor(if (integrity.isClean) Color.parseColor("#D4AF37") else Color.parseColor("#FF8A80"))
-            textSize = 17f
-        }
-
-        val integrityLine = if (integrity.isClean) {
-            "• Root, Debugger, Hook & Tamper Scan: CLEAN ✓"
-        } else {
-            "• INTEGRITY ALERTS:\n" + integrity.issues.joinToString("\n") { "   ⚠ $it" }
-        }
-
-        val tvShieldDetails = TextView(this).apply {
-            text = "$integrityLine\n" +
-                "• Release Cert Pin: ${integrity.certFingerprintShort}\n" +
-                "• Hardened R8 Anti-Reverse-Engineering: ACTIVE\n" +
-                "• Fail-Closed Strong Biometric & AES-256 Vault: ACTIVE\n" +
-                "• Mandatory SHA-256 + Semantic-Version OTA Gate: ACTIVE\n" +
-                "• SC2 E2EE SMS (600k PBKDF2 + Anti-Replay): READY\n" +
-                "• Caller ID API: ${if (apiConfigured) "CONFIGURED" else "NOT SET"}\n" +
-                "• Contact Sync Gmail: ${if (linkedGmail.isNotBlank()) linkedGmail else "NOT LINKED"}"
-            setTextColor(Color.parseColor("#E3F2FD"))
-            textSize = 12f
-            setPadding(0, UiHelpers.dp(this@MainActivity, 8), 0, 0)
-        }
-        shieldCard.addView(tvShieldTitle)
-        shieldCard.addView(tvShieldDetails)
-        llMainList.addView(shieldCard)
-
-        llMainList.addView(
-            createDarkButton("Run Root & Anti-Tamper Integrity Scan", "#142942") {
-                val fresh = SecurityVault.runIntegrityCheck(this)
-                val msg = if (fresh.isClean) {
-                    "All checks passed.\n\nNo root binaries, debuggers, Frida/Xposed hooks, or certificate tampering detected.\nCert Pin: ${fresh.certFingerprintShort}"
-                } else {
-                    "Detected risks:\n\n" + fresh.issues.joinToString("\n") { "• $it" }
-                }
-                AlertDialog.Builder(this)
-                    .setTitle(if (fresh.isClean) "Integrity Check: CLEAN ✓" else "Integrity Check: ALERT")
-                    .setMessage(msg)
-                    .setPositiveButton("OK", null)
-                    .show()
-                renderSecurityTab()
-            }
-        )
-
-        val lockEnabled = SecurityVault.isAppLockEnabled(this)
-        llMainList.addView(
-            createDarkButton(
-                "Strong Biometric / PIN Lock (Auto-Relock 10s): ${if (lockEnabled) "ON" else "OFF"}",
-                if (lockEnabled) "#1B5E20" else "#1E2530"
-            ) {
-                if (!lockEnabled && !SecurityVault.canUseStrongAuth(this)) {
-                    Toast.makeText(
-                        this,
-                        "Set a phone PIN, pattern, password, or strong fingerprint in Android Settings first",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@createDarkButton
-                }
-                SecurityVault.setAppLockEnabled(this, !lockEnabled)
-                Toast.makeText(this, "Strong App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
-                renderSecurityTab()
-            }
-        )
-
-        if (lockEnabled) {
-            llMainList.addView(
-                createDarkButton("Lock SmartComm Now", "#5C1D24") {
-                    SecurityVault.lockNow()
-                    SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
-                        renderSecurityTab()
-                    }
-                }
-            )
-        }
-
-        val screenProtected = SecurityVault.isAntiScreenshotEnabled(this)
-        llMainList.addView(
-            createDarkButton(
-                "Anti-Screenshot & Spy Block: ${if (screenProtected) "ON" else "OFF"}",
-                if (screenProtected) "#1B5E20" else "#1E2530"
-            ) {
-                SecurityVault.setAntiScreenshotEnabled(this, !screenProtected)
-                SecurityVault.applyScreenProtection(this)
-                Toast.makeText(this, "Screenshot block ${if (!screenProtected) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
-                renderSecurityTab()
-            }
-        )
-
-        llMainList.addView(
-            createDarkButton(
-                if (linkedGmail.isNotBlank()) "Gmail Sync: $linkedGmail (Tap to Change)"
-                else "Sign In / Link Gmail for Online Contacts",
-                if (linkedGmail.isNotBlank()) "#0F9D58" else "#1D6BFF"
-            ) {
-                launchGmailAccountPicker()
-            }
-        )
-
-        llMainList.addView(
-            createDarkButton("Notification Pop-ups & Floating Edge Bubbles", "#1E2530") {
-                openNotificationSettings()
-            }
-        )
-
-        if (SimManager.hasMultipleSims(this)) {
-            val currentSmsSim = SimManager.getSelectedSmsSim(this)
-            llMainList.addView(
-                createDarkButton(
-                    "Default SMS Line: ${currentSmsSim?.fullLabel ?: "SIM 1"}",
-                    "#1E2530"
-                ) {
-                    SimManager.showSmsSimPickerDialog(this) { renderSecurityTab() }
-                }
-            )
-        }
-
-        llMainList.addView(createDarkButton("Set as Default SMS App", "#1D6BFF") { requestDefaultSmsRole() })
-        llMainList.addView(createDarkButton("Enable Caller ID Call Screening", "#1E2530") { requestCallScreeningRole() })
-        llMainList.addView(createDarkButton("Configure Caller ID API URL & Key (Encrypted)", "#1E2530") { showCallerApiDialog() })
-        llMainList.addView(createDarkButton("Check for Verified GitHub Update", "#1E2530") {
-            ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
-        })
-
-        val tvBrandFooter = TextView(this).apply {
-            text = "IGL  •  Imperial Goodlife Limited"
-            setTextColor(Color.parseColor("#D4AF37"))
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setPadding(0, UiHelpers.dp(this@MainActivity, 14), 0, UiHelpers.dp(this@MainActivity, 10))
-        }
-        llMainList.addView(tvBrandFooter)
-    }
-
-    private fun openNotificationSettings() {
-        try {
-            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-            }
-            startActivity(intent)
-            Toast.makeText(this, "Enable Bubbles -> All conversations can bubble", Toast.LENGTH_LONG).show()
-        } catch (_: Exception) {
-            Toast.makeText(this, "Open Android Settings > Apps > SmartComm > Notifications", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun createDarkButton(label: String, hexColor: String, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            gravity = Gravity.CENTER
-            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor(hexColor), 14)
-            val pad = UiHelpers.dp(this@MainActivity, 14)
-            setPadding(pad, pad, pad, pad)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun addEmptyMessage(msg: String) {
-        val tv = TextView(this).apply {
-            text = msg
-            setTextColor(Color.parseColor("#8A94A6"))
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(
-                UiHelpers.dp(this@MainActivity, 20),
-                UiHelpers.dp(this@MainActivity, 40),
-                UiHelpers.dp(this@MainActivity, 20),
-                0
-            )
-        }
-        llMainList.addView(tv)
-    }
-
-    private fun openChat(number: String, name: String) {
-        val i = Intent(this, ChatActivity::class.java).apply {
-            putExtra(ChatActivity.EXTRA_NUMBER, number)
-            putExtra(ChatActivity.EXTRA_NAME, name)
-        }
-        startActivity(i)
-    }
-
-    private fun openCallerProfile(number: String, name: String) {
-        val i = Intent(this, CallerProfileActivity::class.java).apply {
-            putExtra(CallerProfileActivity.EXTRA_NUMBER, number)
-            putExtra(CallerProfileActivity.EXTRA_NAME, name)
-        }
-        startActivity(i)
-    }
-
-    private fun showQuickActionMenu() {
-        val items = arrayOf(
-            "Open Dialpad / New Message",
-            "Save New Contact to Gmail",
-            "Create Monthly SMS Group",
-            "Check for Verified Update"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("SmartComm by IGL")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> DialpadSheet.show(this) { refreshCurrentTab() }
-                    1 -> DialpadSheet.showSaveContactDialog(this) { refreshCurrentTab() }
-                    2 -> showCreateGroupDialog()
-                    3 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
-                }
-            }
-            .show()
-    }
-
-    private fun requestDefaultSmsRole() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val rm = getSystemService(RoleManager::class.java)
-            if (rm.isRoleAvailable(RoleManager.ROLE_SMS) && !rm.isRoleHeld(RoleManager.ROLE_SMS)) {
-                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_SMS))
-            } else {
-                Toast.makeText(this, "SmartComm is already your Default SMS app", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
-            intent.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
-            roleLauncher.launch(intent)
-        }
-    }
-
-    private fun requestCallScreeningRole() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val rm = getSystemService(RoleManager::class.java)
-            if (rm.isRoleAvailable(RoleManager.ROLE_CALL_SCREENING) && !rm.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)) {
-                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING))
-            } else {
-                Toast.makeText(this, "Caller ID Screening is already active", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            Toast.makeText(this, "Caller ID Screening requires Android 10+", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun showCallerApiDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 20, 40, 10)
-        }
-        val etUrl = EditText(this).apply {
-            hint = "Paste your HTTPS Apps Script Web App URL"
-            setText(MessageStore.getCallerApiUrl(this@MainActivity))
-        }
-        val etKey = EditText(this).apply {
-            hint = "Secret API Key (stored with AES-256)"
-            setText(MessageStore.getCallerApiKey(this@MainActivity))
-        }
-        layout.addView(etUrl)
-        layout.addView(etKey)
-
-        AlertDialog.Builder(this)
-            .setTitle("Caller ID API Setup")
-            .setView(layout)
-            .setPositiveButton("Save Encrypted") { _, _ ->
-                val url = etUrl.text.toString().trim()
-                if (url.isNotBlank() && !url.startsWith("https://")) {
-                    Toast.makeText(this, "Blocked: Only secure HTTPS URLs are permitted", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
-                }
-                val saved = MessageStore.saveCallerApi(this, url, etKey.text.toString())
-                if (saved) {
-                    Toast.makeText(this, "Caller ID API saved securely", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "Hardware encryption failed — API key not saved", Toast.LENGTH_LONG).show()
-                }
-                if (activeTab == ActiveTab.SECURITY) renderSecurityTab()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun scheduleMonthlyGroupsWorker() {
-        val work = PeriodicWorkRequestBuilder<GroupSchedulerWorker>(30, TimeUnit.DAYS).build()
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "smartcomm_monthly_groups",
-            ExistingPeriodicWorkPolicy.KEEP,
-            work
-        )
-    }
-}
+            layoutParams
