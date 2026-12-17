@@ -276,7 +276,6 @@ object SmartRouter {
             System.currentTimeMillis()
         }
 
-        // In-app attachment handling over mobile data / Wi-Fi (never redirects to external apps)
         if (attachmentUri != null) {
             val resolvedMime = attachmentMime
                 ?: context.contentResolver.getType(attachmentUri)
@@ -342,3 +341,460 @@ object SmartRouter {
     fun retryMediaMessage(context: Context, msg: ChatMessage) {
         val parsed = MediaRelayHelper.parsePayload(msg.body)
         if (parsed == null) {
+            sendMessage(context, msg.sender, msg.body, null, null, msg.id, msg.subscriptionId)
+            return
+        }
+
+        if (parsed.remoteUrl.startsWith("https://")) {
+            dispatchSmsPayload(
+                context = context,
+                recipient = msg.sender,
+                rawPayload = msg.body,
+                quotedText = msg.quotedText,
+                msgId = msg.id,
+                timestamp = msg.timestamp,
+                hasMedia = true,
+                effectiveSubId = if (msg.subscriptionId > 0) msg.subscriptionId else SimManager.getSelectedSmsSubId(context)
+            )
+            return
+        }
+
+        val cachedFile = MediaRelayHelper.findCachedFile(context, msg.id, parsed.fileName)
+        if (cachedFile == null) {
+            postToast(context, "Original attachment file is no longer in cache")
+            return
+        }
+
+        val mime = MediaRelayHelper.mimeForType(parsed.type, parsed.fileName)
+        uploadAndDispatchMedia(
+            context = context.applicationContext,
+            recipient = msg.sender,
+            msgId = msg.id,
+            timestamp = msg.timestamp,
+            quotedText = msg.quotedText,
+            subId = if (msg.subscriptionId > 0) msg.subscriptionId else SimManager.getSelectedSmsSubId(context),
+            mediaType = parsed.type,
+            fileName = parsed.fileName,
+            mimeType = mime,
+            caption = parsed.caption,
+            cachedFile = cachedFile
+        )
+    }
+
+    private fun uploadAndDispatchMedia(
+        context: Context,
+        recipient: String,
+        msgId: String,
+        timestamp: Long,
+        quotedText: String?,
+        subId: Int,
+        mediaType: String,
+        fileName: String,
+        mimeType: String,
+        caption: String,
+        cachedFile: File
+    ) {
+        Thread {
+            if (!MediaRelayHelper.isRelayConfigured(context)) {
+                postToast(context, "Attached in chat. Dial *#*#4451#*#* to configure Media Data Relay for sending over data.")
+                notifyUi(context)
+                return@Thread
+            }
+
+            if (!MediaRelayHelper.isDataAvailable(context)) {
+                scheduleRetryInFiveMinutes(context)
+                postToast(context, "No internet data — queued to send automatically when data returns")
+                notifyUi(context)
+                return@Thread
+            }
+
+            val remoteUrl = MediaRelayHelper.uploadFileOverData(context, cachedFile, mimeType, fileName)
+            if (remoteUrl.isNullOrBlank()) {
+                scheduleRetryInFiveMinutes(context)
+                postToast(context, "Upload paused — will retry automatically when data is stable")
+                notifyUi(context)
+                return@Thread
+            }
+
+            val remotePayload = MediaRelayHelper.encodePayload(mediaType, fileName, remoteUrl, caption)
+            dispatchSmsPayload(
+                context = context,
+                recipient = recipient,
+                rawPayload = remotePayload,
+                quotedText = quotedText,
+                msgId = msgId,
+                timestamp = timestamp,
+                hasMedia = true,
+                effectiveSubId = subId
+            )
+        }.start()
+    }
+
+    private fun dispatchSmsPayload(
+        context: Context,
+        recipient: String,
+        rawPayload: String,
+        quotedText: String?,
+        msgId: String,
+        timestamp: Long,
+        hasMedia: Boolean,
+        effectiveSubId: Int
+    ) {
+        val bodyToSend = if (!SmsCrypto.isEncryptedPayload(rawPayload) &&
+            SmsCrypto.isE2eeEnabled(context, recipient)
+        ) {
+            val passphrase = SmsCrypto.getPassphrase(context, recipient)
+            val encryptedPayload = if (!passphrase.isNullOrBlank()) {
+                SmsCrypto.encryptForSms(rawPayload, passphrase, timestamp)
+            } else {
+                null
+            }
+            if (encryptedPayload == null) {
+                postToast(context, "E2EE encryption failed — message blocked (not sent in plaintext)")
+                return
+            }
+            encryptedPayload
+        } else {
+            rawPayload
+        }
+
+        val airplaneOn = Settings.Global.getInt(
+            context.contentResolver,
+            Settings.Global.AIRPLANE_MODE_ON,
+            0
+        ) != 0
+
+        if (airplaneOn) {
+            MessageStore.saveMessage(
+                context,
+                ChatMessage(
+                    sender = recipient,
+                    body = bodyToSend,
+                    isIncoming = false,
+                    timestamp = timestamp,
+                    hasMedia = hasMedia,
+                    id = msgId,
+                    status = MessageStatus.QUEUED_RETRY,
+                    quotedText = quotedText,
+                    subscriptionId = effectiveSubId
+                )
+            )
+            scheduleRetryInFiveMinutes(context)
+            notifyUi(context)
+            return
+        }
+
+        MessageStore.saveMessage(
+            context,
+            ChatMessage(
+                sender = recipient,
+                body = bodyToSend,
+                isIncoming = false,
+                timestamp = timestamp,
+                hasMedia = hasMedia,
+                id = msgId,
+                status = MessageStatus.SENT_TO_CARRIER,
+                quotedText = quotedText,
+                subscriptionId = effectiveSubId
+            )
+        )
+        notifyUi(context)
+
+        try {
+            val smsManager = SimManager.getSmsManagerForSubId(context, effectiveSubId)
+            val parts = smsManager.divideMessage(bodyToSend)
+            val sentIntents = ArrayList<PendingIntent>()
+            val deliveryIntents = ArrayList<PendingIntent>()
+
+            for (i in parts.indices) {
+                val isLast = (i == parts.lastIndex)
+                val sentIntent = Intent(context, SmsStatusReceiver::class.java).apply {
+                    action = SmsStatusReceiver.ACTION_SMS_SENT
+                    putExtra(SmsStatusReceiver.EXTRA_MSG_ID, msgId)
+                    putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLast)
+                }
+                val deliveryIntent = Intent(context, SmsStatusReceiver::class.java).apply {
+                    action = SmsStatusReceiver.ACTION_SMS_DELIVERED
+                    putExtra(SmsStatusReceiver.EXTRA_MSG_ID, msgId)
+                    putExtra(SmsStatusReceiver.EXTRA_IS_LAST_PART, isLast)
+                }
+                val baseCode = (msgId.hashCode() and 0x0FFFFFFF) + i * 2
+                sentIntents.add(
+                    PendingIntent.getBroadcast(
+                        context,
+                        baseCode,
+                        sentIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+                deliveryIntents.add(
+                    PendingIntent.getBroadcast(
+                        context,
+                        baseCode + 1,
+                        deliveryIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+            }
+
+            smsManager.sendMultipartTextMessage(
+                recipient,
+                null,
+                parts,
+                sentIntents,
+                deliveryIntents
+            )
+        } catch (_: Exception) {
+            MessageStore.updateMessageStatus(context, msgId, MessageStatus.QUEUED_RETRY)
+            scheduleRetryInFiveMinutes(context)
+            notifyUi(context)
+        }
+    }
+
+    private fun postToast(context: Context, message: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(context.applicationContext, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun scheduleRetryInFiveMinutes(context: Context) {
+        val req = OneTimeWorkRequestBuilder<SmsRetryWorker>()
+            .setInitialDelay(5, TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            RETRY_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+    }
+
+    fun cancelRetryIfNoPending(context: Context) {
+        val hasPending = MessageStore.getMessages(context)
+            .any {
+                !it.isIncoming &&
+                    it.status == MessageStatus.QUEUED_RETRY &&
+                    (!it.hasMedia || MediaRelayHelper.isRelayConfigured(context))
+            }
+        if (!hasPending) {
+            WorkManager.getInstance(context).cancelUniqueWork(RETRY_WORK_NAME)
+        }
+    }
+
+    fun notifyUi(context: Context) {
+        context.sendBroadcast(
+            Intent("com.smartcomm.app.NEW_MESSAGE").setPackage(context.packageName)
+        )
+    }
+}
+
+class SmsRetryWorker(appContext: Context, params: WorkerParameters) :
+    CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val pending = MessageStore.getMessages(applicationContext)
+            .filter {
+                !it.isIncoming &&
+                    it.status == MessageStatus.QUEUED_RETRY &&
+                    (!it.hasMedia || MediaRelayHelper.isRelayConfigured(applicationContext))
+            }
+        if (pending.isEmpty()) {
+            SmartRouter.cancelRetryIfNoPending(applicationContext)
+            return Result.success()
+        }
+
+        for (msg in pending) {
+            if (msg.hasMedia) {
+                SmartRouter.retryMediaMessage(applicationContext, msg)
+            } else {
+                SmartRouter.sendMessage(
+                    context = applicationContext,
+                    recipient = msg.sender,
+                    text = msg.body,
+                    quotedText = null,
+                    attachmentUri = null,
+                    existingMsgId = msg.id,
+                    subscriptionId = msg.subscriptionId
+                )
+            }
+        }
+        return Result.success()
+    }
+}
+
+class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
+    CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val targetId = inputData.getString("group_id") ?: "ALL"
+        val groups = MessageStore.getGroups(applicationContext)
+        for (group in groups) {
+            if (targetId == "ALL" && !group.monthlyEnabled) continue
+            if (targetId != "ALL" && group.id != targetId) continue
+            for (number in group.recipients) {
+                try {
+                    SmartRouter.sendMessage(applicationContext, number, group.messageTemplate, null, null)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return Result.success()
+    }
+}
+
+object ForceUpdater {
+    const val CURRENT_VERSION = "2.5.0"
+    private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
+
+    fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {
+        Thread {
+            try {
+                val conn = URL(RELEASES_API).openConnection() as HttpURLConnection
+                conn.setRequestProperty("Accept", "application/vnd.github+json")
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                if (conn.responseCode != 200) {
+                    if (showUpToDateToast) {
+                        activity.runOnUiThread {
+                            Toast.makeText(activity, "Could not check for updates right now", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    return@Thread
+                }
+
+                val json = JSONObject(conn.inputStream.bufferedReader().readText())
+                val latestTag = json.optString("tag_name").removePrefix("v").trim()
+                if (latestTag.isBlank() || !isNewerVersion(latestTag, CURRENT_VERSION)) {
+                    if (showUpToDateToast) {
+                        activity.runOnUiThread {
+                            Toast.makeText(activity, "SmartComm v$CURRENT_VERSION is up to date", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    return@Thread
+                }
+
+                val assets = json.optJSONArray("assets") ?: return@Thread
+                var apkUrl = ""
+                var shaUrl = ""
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    val name = asset.optString("name")
+                    val dlUrl = asset.optString("browser_download_url")
+                    if (name.endsWith(".apk")) apkUrl = dlUrl
+                    if (name.endsWith(".sha256")) shaUrl = dlUrl
+                }
+                if (!isAllowedUpdateUrl(apkUrl)) return@Thread
+                if (!isAllowedUpdateUrl(shaUrl)) {
+                    showBlockedDialog(
+                        activity,
+                        "Update v$latestTag could not be verified and was blocked."
+                    )
+                    return@Thread
+                }
+
+                activity.runOnUiThread {
+                    if (!activity.isFinishing) {
+                        AlertDialog.Builder(activity)
+                            .setTitle("Update Available (v$latestTag)")
+                            .setMessage("A new version of SmartComm is ready to install.")
+                            .setCancelable(false)
+                            .setPositiveButton("Update Now") { _, _ ->
+                                downloadVerifyAndInstall(activity, apkUrl, shaUrl)
+                            }
+                            .show()
+                    }
+                }
+            } catch (_: Exception) {
+                if (showUpToDateToast) {
+                    activity.runOnUiThread {
+                        Toast.makeText(activity, "Check your internet connection and try again", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun isNewerVersion(candidate: String, current: String): Boolean {
+        val candParts = parseVersionParts(candidate)
+        val currParts = parseVersionParts(current)
+        if (candParts.isEmpty() || currParts.isEmpty()) return false
+        val len = maxOf(candParts.size, currParts.size)
+        for (i in 0 until len) {
+            val c = candParts.getOrElse(i) { 0 }
+            val cur = currParts.getOrElse(i) { 0 }
+            if (c != cur) return c > cur
+        }
+        return false
+    }
+
+    private fun parseVersionParts(version: String): List<Int> {
+        val clean = version.trim().removePrefix("v").substringBefore("-")
+        val parts = clean.split(".")
+        if (parts.isEmpty()) return emptyList()
+        return parts.map { seg ->
+            seg.takeWhile { it.isDigit() }.toIntOrNull() ?: return emptyList()
+        }
+    }
+
+    private fun isAllowedUpdateUrl(url: String): Boolean {
+        return url.startsWith("https://github.com/RemmyMushi/SmartCom/") ||
+            url.startsWith("https://objects.githubusercontent.com/")
+    }
+
+    private fun downloadVerifyAndInstall(activity: Activity, apkUrl: String, shaUrl: String) {
+        Toast.makeText(activity, "Downloading update...", Toast.LENGTH_LONG).show()
+        Thread {
+            val outFile = File(activity.externalCacheDir, "smartcomm-update.apk")
+            try {
+                if (!isAllowedUpdateUrl(shaUrl)) {
+                    showBlockedDialog(activity, "Update integrity check unavailable. Update blocked.")
+                    return@Thread
+                }
+
+                URL(apkUrl).openStream().use { input ->
+                    outFile.outputStream().use { output -> input.copyTo(output) }
+                }
+
+                val expectedHash = URL(shaUrl).readText().trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                val actualHash = SecurityVault.sha256File(outFile)
+                if (expectedHash.length != 64 || !expectedHash.equals(actualHash, ignoreCase = true)) {
+                    outFile.delete()
+                    showBlockedDialog(activity, "Update integrity verification failed. File deleted.")
+                    return@Thread
+                }
+
+                if (!SecurityVault.verifyApkSignatureMatchesCurrent(activity, outFile)) {
+                    outFile.delete()
+                    showBlockedDialog(activity, "Signature mismatch. Update blocked.")
+                    return@Thread
+                }
+
+                val apkUri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    outFile
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.runOnUiThread { activity.startActivity(installIntent) }
+            } catch (e: Exception) {
+                outFile.delete()
+                activity.runOnUiThread {
+                    Toast.makeText(activity, "Update failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun showBlockedDialog(activity: Activity, reason: String) {
+        activity.runOnUiThread {
+            if (!activity.isFinishing) {
+                AlertDialog.Builder(activity)
+                    .setTitle("Update Blocked")
+                    .setMessage(reason)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
+    }
+}
+// END OF SmartRouterAndUpdater.kt

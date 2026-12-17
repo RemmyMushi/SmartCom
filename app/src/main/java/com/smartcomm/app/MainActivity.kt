@@ -1099,4 +1099,372 @@ class MainActivity : AppCompatActivity() {
             )
             val p = UiHelpers.dp(this@MainActivity, 12)
             setPadding(p, p, p, p)
-            layoutParams
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiHelpers.dp(this@MainActivity, 6)
+            }
+        }
+
+        val tvSelectedSummary = TextView(this).apply {
+            text = "Tap above to open your full contact list, search, and tick contacts one by one."
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiHelpers.dp(this@MainActivity, 12)
+            }
+        }
+
+        val etTemplate = EditText(this).apply {
+            hint = "Monthly message text"
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8A94A6"))
+            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#1A1F29"), 12)
+            val p = UiHelpers.dp(this@MainActivity, 12)
+            setPadding(p, p, p, p)
+        }
+
+        btnPickContacts.setOnClickListener {
+            ContactPickerSheet.showMultiSelect(
+                activity = this,
+                title = "Add Contacts to Group",
+                preselectedNumbers = selectedNumbers
+            ) { picked ->
+                selectedNumbers.clear()
+                selectedNumbers.addAll(picked)
+                btnPickContacts.text = "Edit Selected Contacts (${selectedNumbers.size} selected)"
+                val names = selectedNumbers.take(5).joinToString(", ") {
+                    ContactAndCallStore.resolveContactName(this, it)
+                }
+                val more = if (selectedNumbers.size > 5) " +${selectedNumbers.size - 5} more" else ""
+                tvSelectedSummary.text = "Selected: $names$more"
+                tvSelectedSummary.setTextColor(Color.parseColor("#4FC3F7"))
+            }
+        }
+
+        layout.addView(etName)
+        layout.addView(btnPickContacts)
+        layout.addView(tvSelectedSummary)
+        layout.addView(etTemplate)
+
+        AlertDialog.Builder(this)
+            .setTitle("New Monthly SMS Group")
+            .setView(layout)
+            .setPositiveButton("Save Group") { _, _ ->
+                val name = etName.text.toString().trim()
+                val template = etTemplate.text.toString().trim()
+                if (name.isBlank() || selectedNumbers.isEmpty() || template.isBlank()) {
+                    Toast.makeText(
+                        this,
+                        "Enter a group name, select at least 1 contact, and write the message",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
+                val groups = MessageStore.getGroups(this)
+                groups.add(
+                    SmsGroup(
+                        id = UUID.randomUUID().toString(),
+                        name = name,
+                        messageTemplate = template,
+                        recipients = selectedNumbers.toMutableList(),
+                        monthlyEnabled = true
+                    )
+                )
+                MessageStore.saveGroups(this, groups)
+                scheduleMonthlyGroupsWorker()
+                Toast.makeText(this, "Group '$name' saved (${selectedNumbers.size} contacts)", Toast.LENGTH_SHORT).show()
+                if (activeTab == ActiveTab.GROUPS) renderGroupsTab()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showGroupActionsDialog(groups: MutableList<SmsGroup>, index: Int) {
+        val group = groups[index]
+        val actions = arrayOf(
+            "Send Group Message Now",
+            "Add / Remove Contacts (Checklist)",
+            "Edit Message Text",
+            "Delete Group"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(group.name)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> {
+                        val req = OneTimeWorkRequestBuilder<GroupSchedulerWorker>()
+                            .setInputData(workDataOf("group_id" to group.id))
+                            .build()
+                        WorkManager.getInstance(this).enqueue(req)
+                        Toast.makeText(this, "Sending to ${group.recipients.size} recipients...", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> {
+                        ContactPickerSheet.showMultiSelect(
+                            activity = this,
+                            title = "Contacts in ${group.name}",
+                            preselectedNumbers = group.recipients
+                        ) { picked ->
+                            group.recipients.clear()
+                            group.recipients.addAll(picked)
+                            MessageStore.saveGroups(this, groups)
+                            Toast.makeText(this, "Updated ${group.name} (${picked.size} contacts)", Toast.LENGTH_SHORT).show()
+                            renderGroupsTab()
+                        }
+                    }
+                    2 -> {
+                        val etMsg = EditText(this).apply { setText(group.messageTemplate) }
+                        AlertDialog.Builder(this)
+                            .setTitle("Edit Monthly Message")
+                            .setView(etMsg)
+                            .setPositiveButton("Update") { _, _ ->
+                                groups[index] = group.copy(messageTemplate = etMsg.text.toString().trim())
+                                MessageStore.saveGroups(this, groups)
+                                renderGroupsTab()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    3 -> {
+                        groups.removeAt(index)
+                        MessageStore.saveGroups(this, groups)
+                        renderGroupsTab()
+                        Toast.makeText(this, "Group deleted", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun renderSecurityTab() {
+        llMainList.removeAllViews()
+
+        val linkedGmail = ContactAndCallStore.getLinkedGmail(this)
+        val lockEnabled = SecurityVault.isAppLockEnabled(this)
+
+        // 1. Security App Lock
+        llMainList.addView(
+            createDarkButton(
+                "Biometric / PIN App Lock: ${if (lockEnabled) "ON" else "OFF"}",
+                if (lockEnabled) "#1B5E20" else "#1E2530"
+            ) {
+                if (!lockEnabled && !SecurityVault.canUseStrongAuth(this)) {
+                    Toast.makeText(
+                        this,
+                        "Set a phone PIN, pattern, password, or fingerprint in Android Settings first",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@createDarkButton
+                }
+                SecurityVault.setAppLockEnabled(this, !lockEnabled)
+                Toast.makeText(this, "App Lock ${if (!lockEnabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                renderSecurityTab()
+            }
+        )
+
+        if (lockEnabled) {
+            llMainList.addView(
+                createDarkButton("Lock SmartComm Now", "#5C1D24") {
+                    SecurityVault.lockNow()
+                    SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+                        renderSecurityTab()
+                    }
+                }
+            )
+        }
+
+        // 2. Anti-Screenshot & Spy Block
+        val screenProtected = SecurityVault.isAntiScreenshotEnabled(this)
+        llMainList.addView(
+            createDarkButton(
+                "Anti-Screenshot & Spy Block: ${if (screenProtected) "ON" else "OFF"}",
+                if (screenProtected) "#1B5E20" else "#1E2530"
+            ) {
+                SecurityVault.setAntiScreenshotEnabled(this, !screenProtected)
+                SecurityVault.applyScreenProtection(this)
+                Toast.makeText(this, "Screenshot block ${if (!screenProtected) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+                renderSecurityTab()
+            }
+        )
+
+        // 3. Gmail Sync
+        llMainList.addView(
+            createDarkButton(
+                if (linkedGmail.isNotBlank()) "Gmail Sync: $linkedGmail (Tap to Change)"
+                else "Link Gmail for Contacts Sync",
+                if (linkedGmail.isNotBlank()) "#0F9D58" else "#1D6BFF"
+            ) {
+                launchGmailAccountPicker()
+            }
+        )
+
+        // 4. Pop-up Notifications & Bubbles
+        llMainList.addView(
+            createDarkButton("Notification Pop-ups & Floating Bubbles", "#1E2530") {
+                openNotificationSettings()
+            }
+        )
+
+        // 5. Default SMS Line (dynamically supports SIM 1, 2, 3, 4, 5, 6+ depending on device lines)
+        val activeSims = SimManager.getActiveSims(this)
+        val smsSimLabel = if (activeSims.isEmpty()) {
+            "Default SMS Line: System Default"
+        } else {
+            val currentSmsSim = SimManager.getSelectedSmsSim(this)
+            val lineCount = if (activeSims.size == 1) "1 line" else "${activeSims.size} lines"
+            "Default SMS Line: ${currentSmsSim?.fullLabel ?: "SIM 1"} ($lineCount)"
+        }
+        llMainList.addView(
+            createDarkButton(smsSimLabel, "#1E2530") {
+                if (activeSims.isEmpty()) {
+                    Toast.makeText(this, "No active SIM / eSIM lines detected", Toast.LENGTH_SHORT).show()
+                } else {
+                    SimManager.showSmsSimPickerDialog(this) { renderSecurityTab() }
+                }
+            }
+        )
+
+        // 6. Set as Default SMS App
+        llMainList.addView(createDarkButton("Set as Default SMS App", "#1D6BFF") { requestDefaultSmsRole() })
+
+        // 7. Set as Default Phone App
+        llMainList.addView(createDarkButton("Set as Default Phone App", "#1D6BFF") { requestDefaultDialerRole() })
+
+        // 8. Check for Updates
+        llMainList.addView(
+            createDarkButton("Check for Updates", "#1E2530") {
+                ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+            }
+        )
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+            startActivity(intent)
+            Toast.makeText(this, "Enable Bubbles -> All conversations can bubble", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Open Android Settings > Apps > SmartComm > Notifications", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun createDarkButton(label: String, hexColor: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor(hexColor), 14)
+            val pad = UiHelpers.dp(this@MainActivity, 14)
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun addEmptyMessage(msg: String) {
+        val tv = TextView(this).apply {
+            text = msg
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(
+                UiHelpers.dp(this@MainActivity, 20),
+                UiHelpers.dp(this@MainActivity, 40),
+                UiHelpers.dp(this@MainActivity, 20),
+                0
+            )
+        }
+        llMainList.addView(tv)
+    }
+
+    private fun openChat(number: String, name: String) {
+        val i = Intent(this, ChatActivity::class.java).apply {
+            putExtra(ChatActivity.EXTRA_NUMBER, number)
+            putExtra(ChatActivity.EXTRA_NAME, name)
+        }
+        startActivity(i)
+    }
+
+    private fun openCallerProfile(number: String, name: String) {
+        val i = Intent(this, CallerProfileActivity::class.java).apply {
+            putExtra(CallerProfileActivity.EXTRA_NUMBER, number)
+            putExtra(CallerProfileActivity.EXTRA_NAME, name)
+        }
+        startActivity(i)
+    }
+
+    private fun showQuickActionMenu() {
+        val items = arrayOf(
+            "Open Dialpad / New Message",
+            "Save New Contact to Gmail",
+            "Create Monthly SMS Group",
+            "Check for Updates"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Quick Actions")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> DialpadSheet.show(this) { refreshCurrentTab() }
+                    1 -> DialpadSheet.showSaveContactDialog(this) { refreshCurrentTab() }
+                    2 -> showCreateGroupDialog()
+                    3 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+                }
+            }
+            .show()
+    }
+
+    private fun requestDefaultSmsRole() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = getSystemService(RoleManager::class.java)
+            if (rm.isRoleAvailable(RoleManager.ROLE_SMS) && !rm.isRoleHeld(RoleManager.ROLE_SMS)) {
+                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_SMS))
+            } else {
+                Toast.makeText(this, "SmartComm is already your Default SMS app", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
+            intent.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+            roleLauncher.launch(intent)
+        }
+    }
+
+    private fun requestDefaultDialerRole() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = getSystemService(RoleManager::class.java)
+            if (rm.isRoleAvailable(RoleManager.ROLE_DIALER) && !rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
+                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER))
+            } else {
+                Toast.makeText(this, "SmartComm is already your Default Phone app", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
+                putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+            }
+            roleLauncher.launch(intent)
+        }
+    }
+
+    private fun scheduleMonthlyGroupsWorker() {
+        val work = PeriodicWorkRequestBuilder<GroupSchedulerWorker>(30, TimeUnit.DAYS).build()
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "smartcomm_monthly_groups",
+            ExistingPeriodicWorkPolicy.KEEP,
+            work
+        )
+    }
+}
+// END OF MainActivity.kt
