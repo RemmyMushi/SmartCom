@@ -190,29 +190,17 @@ object SecretAdminTools {
         val ownerLock = if (BuildConfig.OWNER_EMAIL_HASH.isNotBlank()) "LOCKED TO OWNER GMAIL" else "UNLOCKED"
 
         val body = if (report.isClean) {
-            "Status: CLEAN ✓
-
-" +
-                "• Version: v${ForceUpdater.CURRENT_VERSION}
-" +
-                "• Cert Pin: ${report.certFingerprintShort}
-" +
-                "• Owner Admin Guard: $ownerLock
-" +
-                "• Root / Debugger / Hook Scan: None detected
-" +
-                "• Caller ID API: $apiState
-" +
+            "Status: CLEAN ✓\n\n" +
+                "• Version: v${ForceUpdater.CURRENT_VERSION}\n" +
+                "• Cert Pin: ${report.certFingerprintShort}\n" +
+                "• Owner Admin Guard: $ownerLock\n" +
+                "• Root / Debugger / Hook Scan: None detected\n" +
+                "• Caller ID API: $apiState\n" +
                 "• Media Data Relay: $mediaState"
         } else {
-            "Status: WARNING
-
-" +
-                report.issues.joinToString("
-") { "• $it" } +
-                "
-
-• Cert Pin: ${report.certFingerprintShort}"
+            "Status: WARNING\n\n" +
+                report.issues.joinToString("\n") { "• $it" } +
+                "\n\n• Cert Pin: ${report.certFingerprintShort}"
         }
 
         AlertDialog.Builder(activity)
