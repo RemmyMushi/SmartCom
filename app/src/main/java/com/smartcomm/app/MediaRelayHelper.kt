@@ -201,7 +201,7 @@ object MediaRelayHelper {
             }
 
             file.inputStream().use { input ->
-                conn.outputStream().use { output ->
+                conn.outputStream.use { output ->
                     input.copyTo(output)
                 }
             }
