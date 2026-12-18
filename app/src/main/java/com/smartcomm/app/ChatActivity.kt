@@ -11,7 +11,13 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Bundle
 import android.text.InputType
 import android.text.Layout
@@ -51,6 +57,8 @@ class ChatActivity : AppCompatActivity() {
         private const val PREFS_UI = "smartcomm_chat_ui"
         private const val KEY_FONT_SP = "chat_font_sp"
         private const val INITIAL_RENDER_LIMIT = 80
+        private const val COLLAPSE_CHAR_THRESHOLD = 320
+        private const val COLLAPSE_LINE_THRESHOLD = 8
 
         private val imgExecutor = Executors.newFixedThreadPool(2)
         private val bitmapCache = object : LruCache<String, Bitmap>(8 * 1024) {
@@ -69,9 +77,32 @@ class ChatActivity : AppCompatActivity() {
     private var pendingLocationAction: AttachmentAction? = null
     private var chatFontSizeSp: Float = 15f
     private var showAllOlderMessages: Boolean = false
+    private val expandedMessageIds = mutableSetOf<String>()
 
     private val messageTextViews = mutableListOf<TextView>()
     private val activeDownloads = Collections.synchronizedSet(mutableSetOf<String>())
+    private var voiceRecorder: MediaRecorder? = null
+    private var voiceRecordFile: File? = null
+    private var voiceRecordStartMs: Long = 0L
+    private var isRecordingVoice: Boolean = false
+    private var llVoiceRecBar: LinearLayout? = null
+    private var tvVoiceRecTimer: TextView? = null
+    private var btnVoiceMic: TextView? = null
+    private val voiceHandler = Handler(Looper.getMainLooper())
+    private var inlinePlayer: MediaPlayer? = null
+    private var playingMsgId: String? = null
+
+    private val voiceTimerRunnable = object : Runnable {
+        override fun run() {
+            if (isRecordingVoice) {
+                val sec = ((System.currentTimeMillis() - voiceRecordStartMs) / 1000L).coerceAtLeast(0L)
+                val mm = sec / 60L
+                val ss = sec % 60L
+                tvVoiceRecTimer?.text = String.format(Locale.US, "🔴 Recording voice note  %02d:%02d", mm, ss)
+                voiceHandler.postDelayed(this, 500L)
+            }
+        }
+    }
     private lateinit var scaleDetector: ScaleGestureDetector
 
     private lateinit var svMessages: ScrollView
@@ -147,6 +178,16 @@ class ChatActivity : AppCompatActivity() {
             }
         } else {
             Toast.makeText(this, "Location permission is required to share GPS pins", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startVoiceNoteRecording()
+        } else {
+            Toast.makeText(this, "Microphone permission is required to record voice notes", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -261,6 +302,8 @@ class ChatActivity : AppCompatActivity() {
         val btnSend = findViewById<TextView>(R.id.btnChatSend)
         btnSend.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1D6BFF"), 21)
         btnSend.setOnClickListener { sendCurrentMessage() }
+
+        installVoiceNoteComposerControls(btnSend)
 
         tvQuotedPreview.setOnClickListener {
             quotedText = null
@@ -462,6 +505,97 @@ class ChatActivity : AppCompatActivity() {
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
             tv.letterSpacing = 0f
             tv.setLineSpacing(lineExtra, 1.15f)
+            tv.requestLayout()
+        }
+    }
+
+    private fun isLongMessage(text: String): Boolean {
+        if (text.length > COLLAPSE_CHAR_THRESHOLD) return true
+        var newlineCount = 0
+        for (ch in text) {
+            if (ch == '\n') {
+                newlineCount++
+                if (newlineCount >= COLLAPSE_LINE_THRESHOLD) return true
+            }
+        }
+        return false
+    }
+
+    private fun buildCollapsedPreview(text: String): String {
+        val lines = text.split("\n")
+        val trimmedByLines = if (lines.size > COLLAPSE_LINE_THRESHOLD) {
+            lines.take(COLLAPSE_LINE_THRESHOLD).joinToString("\n")
+        } else {
+            text
+        }
+        return if (trimmedByLines.length > COLLAPSE_CHAR_THRESHOLD) {
+            trimmedByLines.take(COLLAPSE_CHAR_THRESHOLD).trimEnd() + "…"
+        } else {
+            trimmedByLines.trimEnd() + "…"
+        }
+    }
+
+    private fun addExpandableTextToBubble(
+        bubble: LinearLayout,
+        msgId: String,
+        fullText: String,
+        textColor: Int,
+        maxTextWidth: Int,
+        lineExtra: Float
+    ) {
+        val needsCollapse = isLongMessage(fullText)
+        val isExpanded = expandedMessageIds.contains(msgId)
+        val initialText = if (needsCollapse && !isExpanded) buildCollapsedPreview(fullText) else fullText
+
+        val tv = TextView(this).apply {
+            text = initialText
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
+            letterSpacing = 0f
+            setLineSpacing(lineExtra, 1.15f)
+            breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+            hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+            // Explicit WRAP_CONTENT prevents vertical LinearLayout.forceUniformWidth() from
+            // locking TextView width to the narrow timestamp row and clipping wrapped lines.
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            maxWidth = maxTextWidth.coerceAtLeast(UiHelpers.dp(this@ChatActivity, 200))
+            setLinkTextColor(Color.parseColor("#80D8FF"))
+            Linkify.addLinks(this, Linkify.WEB_URLS)
+        }
+        messageTextViews.add(tv)
+        bubble.addView(tv)
+
+        if (needsCollapse) {
+            val tvToggle = TextView(this).apply {
+                text = if (isExpanded) "Show less ▴" else "Read more ▾"
+                setTextColor(Color.parseColor("#80D8FF"))
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = UiHelpers.dp(this@ChatActivity, 6)
+                }
+                setPadding(0, UiHelpers.dp(this@ChatActivity, 2), UiHelpers.dp(this@ChatActivity, 8), UiHelpers.dp(this@ChatActivity, 2))
+            }
+            tvToggle.setOnClickListener {
+                val nowExpanded = if (expandedMessageIds.contains(msgId)) {
+                    expandedMessageIds.remove(msgId)
+                    false
+                } else {
+                    expandedMessageIds.add(msgId)
+                    true
+                }
+                tv.text = if (nowExpanded) fullText else buildCollapsedPreview(fullText)
+                Linkify.addLinks(tv, Linkify.WEB_URLS)
+                tv.requestLayout()
+                tvToggle.text = if (nowExpanded) "Show less ▴" else "Read more ▾"
+            }
+            bubble.addView(tvToggle)
         }
     }
 
@@ -485,6 +619,8 @@ class ChatActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        stopVoiceNoteRecording(sendAfterStop = false)
+        stopInlineAudioPlayback()
         try {
             unregisterReceiver(liveReceiver)
         } catch (_: Exception) {
@@ -605,6 +741,246 @@ class ChatActivity : AppCompatActivity() {
             tvSimSelector.visibility = View.VISIBLE
         } else {
             tvSimSelector.visibility = View.GONE
+        }
+    }
+
+    private fun installVoiceNoteComposerControls(btnSend: TextView) {
+        val composerRow = etInput.parent as? LinearLayout ?: return
+        val mic = TextView(this).apply {
+            text = "🎙"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(this@ChatActivity, Color.parseColor("#1E2530"), 21)
+            layoutParams = LinearLayout.LayoutParams(
+                UiHelpers.dp(this@ChatActivity, 42),
+                UiHelpers.dp(this@ChatActivity, 42)
+            ).apply {
+                marginEnd = UiHelpers.dp(this@ChatActivity, 6)
+            }
+            setOnClickListener {
+                if (isRecordingVoice) {
+                    stopVoiceNoteRecording(sendAfterStop = true)
+                } else if (ContextCompat.checkSelfPermission(this@ChatActivity, Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED
+                ) {
+                    startVoiceNoteRecording()
+                } else {
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
+        btnVoiceMic = mic
+        val sendIdx = composerRow.indexOfChild(btnSend)
+        if (sendIdx >= 0) {
+            composerRow.addView(mic, sendIdx)
+        } else {
+            composerRow.addView(mic)
+        }
+
+        val rootCol = composerRow.parent as? LinearLayout ?: return
+        val recBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = UiHelpers.makeRoundedDrawable(
+                this@ChatActivity,
+                Color.parseColor("#3B1217"),
+                14,
+                Color.parseColor("#EF5350")
+            )
+            val p = UiHelpers.dp(this@ChatActivity, 10)
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                val hm = UiHelpers.dp(this@ChatActivity, 10)
+                setMargins(hm, UiHelpers.dp(this@ChatActivity, 4), hm, UiHelpers.dp(this@ChatActivity, 4))
+            }
+            visibility = View.GONE
+        }
+
+        val timer = TextView(this).apply {
+            text = "🔴 Recording voice note  00:00"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvVoiceRecTimer = timer
+
+        val btnCancelRec = TextView(this).apply {
+            text = "Cancel"
+            setTextColor(Color.parseColor("#FFCDD2"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(this@ChatActivity, Color.parseColor("#5C1D24"), 12)
+            setPadding(
+                UiHelpers.dp(this@ChatActivity, 12),
+                UiHelpers.dp(this@ChatActivity, 6),
+                UiHelpers.dp(this@ChatActivity, 12),
+                UiHelpers.dp(this@ChatActivity, 6)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = UiHelpers.dp(this@ChatActivity, 8)
+            }
+            setOnClickListener { stopVoiceNoteRecording(sendAfterStop = false) }
+        }
+
+        val btnSendRec = TextView(this).apply {
+            text = "Send ✓"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = UiHelpers.makeRoundedDrawable(this@ChatActivity, Color.parseColor("#0F9D58"), 12)
+            setPadding(
+                UiHelpers.dp(this@ChatActivity, 12),
+                UiHelpers.dp(this@ChatActivity, 6),
+                UiHelpers.dp(this@ChatActivity, 12),
+                UiHelpers.dp(this@ChatActivity, 6)
+            )
+            setOnClickListener { stopVoiceNoteRecording(sendAfterStop = true) }
+        }
+
+        recBar.addView(timer)
+        recBar.addView(btnCancelRec)
+        recBar.addView(btnSendRec)
+        llVoiceRecBar = recBar
+
+        val rowIdx = rootCol.indexOfChild(composerRow)
+        if (rowIdx >= 0) {
+            rootCol.addView(recBar, rowIdx)
+        } else {
+            rootCol.addView(recBar)
+        }
+    }
+
+    private fun startVoiceNoteRecording() {
+        stopInlineAudioPlayback()
+        try {
+            val outDir = externalCacheDir ?: cacheDir
+            val outFile = File(outDir, "VoiceNote_${System.currentTimeMillis()}.m4a")
+            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioEncodingBitRate(64_000)
+            recorder.setAudioSamplingRate(22_050)
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.prepare()
+            recorder.start()
+
+            voiceRecorder = recorder
+            voiceRecordFile = outFile
+            voiceRecordStartMs = System.currentTimeMillis()
+            isRecordingVoice = true
+
+            btnVoiceMic?.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#D32F2F"), 21)
+            llVoiceRecBar?.visibility = View.VISIBLE
+            voiceHandler.removeCallbacks(voiceTimerRunnable)
+            voiceHandler.post(voiceTimerRunnable)
+        } catch (_: Exception) {
+            stopVoiceNoteRecording(sendAfterStop = false)
+            Toast.makeText(this, "Could not start voice recording", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopVoiceNoteRecording(sendAfterStop: Boolean) {
+        if (!isRecordingVoice && voiceRecorder == null) return
+        isRecordingVoice = false
+        voiceHandler.removeCallbacks(voiceTimerRunnable)
+        llVoiceRecBar?.visibility = View.GONE
+        btnVoiceMic?.background = UiHelpers.makeRoundedDrawable(this, Color.parseColor("#1E2530"), 21)
+
+        val file = voiceRecordFile
+        val durationSec = ((System.currentTimeMillis() - voiceRecordStartMs) / 1000L).coerceAtLeast(0L)
+        try {
+            voiceRecorder?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            voiceRecorder?.release()
+        } catch (_: Exception) {
+        }
+        voiceRecorder = null
+        voiceRecordFile = null
+
+        if (!sendAfterStop || file == null || !file.exists() || file.length() < 512L || durationSec < 1L) {
+            file?.delete()
+            if (sendAfterStop) {
+                Toast.makeText(this, "Voice note too short", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        try {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val subId = if (activeChatSubId > 0) activeChatSubId else SimManager.getSelectedSmsSubId(this)
+            val caption = "Voice note (${String.format(Locale.US, "%d:%02d", durationSec / 60L, durationSec % 60L)})"
+            SmartRouter.sendMessage(
+                context = this,
+                recipient = contactNumber,
+                text = caption,
+                quotedText = quotedText,
+                attachmentUri = uri,
+                existingMsgId = null,
+                subscriptionId = subId,
+                attachmentMime = "audio/mp4",
+                attachmentLabel = "[Voice Note]"
+            )
+            quotedText = null
+            tvQuotedPreview.visibility = View.GONE
+            renderMessages()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Failed to send voice note", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopInlineAudioPlayback() {
+        try {
+            inlinePlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            inlinePlayer?.release()
+        } catch (_: Exception) {
+        }
+        inlinePlayer = null
+        playingMsgId = null
+    }
+
+    private fun toggleInlineAudioPlayback(msgId: String, file: File) {
+        if (playingMsgId == msgId && inlinePlayer != null) {
+            stopInlineAudioPlayback()
+            renderMessages()
+            return
+        }
+        stopInlineAudioPlayback()
+        try {
+            val mp = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                setOnCompletionListener {
+                    stopInlineAudioPlayback()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) renderMessages()
+                    }
+                }
+                prepare()
+                start()
+            }
+            inlinePlayer = mp
+            playingMsgId = msgId
+            renderMessages()
+        } catch (_: Exception) {
+            stopInlineAudioPlayback()
+            Toast.makeText(this, "Could not play audio clip", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -750,8 +1126,8 @@ class ChatActivity : AppCompatActivity() {
         }
 
         val screenWidth = resources.displayMetrics.widthPixels
-        val incomingBubbleMaxWidth = (screenWidth * 0.86f).toInt()
-        val outgoingBubbleMaxWidth = (screenWidth * 0.78f).toInt()
+        val incomingBubbleMaxWidth = (screenWidth * 0.84f).toInt()
+        val outgoingBubbleMaxWidth = (screenWidth * 0.80f).toInt()
         val hPad = UiHelpers.dp(this, 16)
         val vPad = UiHelpers.dp(this, 12)
         val lineExtra = UiHelpers.dp(this, 3).toFloat()
@@ -867,7 +1243,10 @@ class ChatActivity : AppCompatActivity() {
                         isSingleLine = true
                     }
 
+                    val isPlayingThis = (media.type == "audio" && playingMsgId == msg.id)
                     val subStatus = when {
+                        isPlayingThis -> "⏸ Playing voice note • Tap to stop"
+                        cachedFile != null && media.type == "audio" -> "▶ Tap to play voice note"
                         cachedFile != null -> "$typeLabel • Tap to open"
                         media.remoteUrl.startsWith("https://") && activeDownloads.contains(msg.id) ->
                             "Downloading $typeLabel over data..."
@@ -892,6 +1271,7 @@ class ChatActivity : AppCompatActivity() {
 
                     mediaCard.setOnClickListener {
                         when {
+                            cachedFile != null && media.type == "audio" -> toggleInlineAudioPlayback(msg.id, cachedFile)
                             cachedFile != null -> openCachedMediaFile(cachedFile, media)
                             media.remoteUrl.startsWith("https://") -> {
                                 if (MediaRelayHelper.isDataAvailable(this)) {
@@ -912,38 +1292,29 @@ class ChatActivity : AppCompatActivity() {
                 }
 
                 if (media.caption.isNotBlank()) {
-                    val tvCaption = TextView(this).apply {
-                        text = media.caption
-                        setTextColor(Color.WHITE)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
-                        letterSpacing = 0f
-                        setLineSpacing(lineExtra, 1.15f)
-                        breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
-                        hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
-                        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                        maxWidth = maxTextWidth.coerceAtLeast(UiHelpers.dp(this@ChatActivity, 200))
-                        setLinkTextColor(Color.parseColor("#80D8FF"))
-                        Linkify.addLinks(this, Linkify.WEB_URLS)
-                    }
-                    messageTextViews.add(tvCaption)
-                    bubble.addView(tvCaption)
+                    addExpandableTextToBubble(
+                        bubble = bubble,
+                        msgId = "${msg.id}_cap",
+                        fullText = media.caption,
+                        textColor = Color.WHITE,
+                        maxTextWidth = maxTextWidth,
+                        lineExtra = lineExtra
+                    )
                 }
             } else {
-                val tvBody = TextView(this).apply {
-                    text = display.displayText
-                    setTextColor(if (display.isEncrypted && !display.decryptedOk) Color.parseColor("#FFD54F") else Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, chatFontSizeSp)
-                    letterSpacing = 0f
-                    setLineSpacing(lineExtra, 1.15f)
-                    breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
-                    hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
-                    textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                    maxWidth = maxTextWidth.coerceAtLeast(UiHelpers.dp(this@ChatActivity, 200))
-                    setLinkTextColor(Color.parseColor("#80D8FF"))
-                    Linkify.addLinks(this, Linkify.WEB_URLS)
+                val bodyColor = if (display.isEncrypted && !display.decryptedOk) {
+                    Color.parseColor("#FFD54F")
+                } else {
+                    Color.WHITE
                 }
-                messageTextViews.add(tvBody)
-                bubble.addView(tvBody)
+                addExpandableTextToBubble(
+                    bubble = bubble,
+                    msgId = msg.id,
+                    fullText = display.displayText,
+                    textColor = bodyColor,
+                    maxTextWidth = maxTextWidth,
+                    lineExtra = lineExtra
+                )
             }
 
             val metaRow = LinearLayout(this).apply {
@@ -1059,6 +1430,9 @@ class ChatActivity : AppCompatActivity() {
     private fun showMessageActions(msg: ChatMessage, display: SmsDisplayResult) {
         val media = if (display.decryptedOk) MediaRelayHelper.parsePayload(display.displayText) else null
         val options = mutableListOf("Quote & Reply", "Copy Message", "Delete Message")
+        if (kotlin.math.abs(chatFontSizeSp - 15f) > 2f) {
+            options.add("Reset Text Size (Normal)")
+        }
         if (display.isEncrypted && !display.decryptedOk) {
             options.add(0, "Enter Shared E2EE Passphrase")
         }
@@ -1103,6 +1477,13 @@ class ChatActivity : AppCompatActivity() {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("SmartComm Message", copyText))
                         Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                    }
+                    "Reset Text Size (Normal)" -> {
+                        chatFontSizeSp = 15f
+                        getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+                            .edit().putFloat(KEY_FONT_SP, chatFontSizeSp).apply()
+                        applyLiveFontScale()
+                        Toast.makeText(this, "Text size reset to normal", Toast.LENGTH_SHORT).show()
                     }
                     "Delete Message" -> confirmDeleteMessage(msg)
                 }

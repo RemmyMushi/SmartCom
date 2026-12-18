@@ -799,7 +799,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.5.2"
+    const val CURRENT_VERSION = "2.5.3"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     // Manual, optional update check — only runs when the user taps "Check for Updates"

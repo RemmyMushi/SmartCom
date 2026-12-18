@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -336,6 +337,9 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.READ_PHONE_NUMBERS,
             Manifest.permission.CALL_PHONE
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -1385,6 +1389,43 @@ class MainActivity : AppCompatActivity() {
                 if (linkedGmail.isNotBlank()) "#0F9D58" else "#1D6BFF"
             ) {
                 launchGmailAccountPicker()
+            }
+        )
+
+                // 3b. Floating Caller ID Banner
+        val overlayPerm = CallerIdOverlayHelper.canDrawOverlay(this)
+        val callerBannerOn = CallerIdOverlayHelper.isEnabled(this) && overlayPerm
+        llMainList.addView(
+            createDarkButton(
+                "Floating Caller ID Banner: ${if (callerBannerOn) "ON" else "OFF"}",
+                if (callerBannerOn) "#1B5E20" else "#1E2530"
+            ) {
+                if (!CallerIdOverlayHelper.canDrawOverlay(this)) {
+                    CallerIdOverlayHelper.setEnabled(this, true)
+                    try {
+                        val i = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(i)
+                        Toast.makeText(
+                            this,
+                            "Allow 'Display over other apps' for SmartComm to show Floating Caller ID",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "Enable 'Display over other apps' in Android Settings", Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    val next = !CallerIdOverlayHelper.isEnabled(this)
+                    CallerIdOverlayHelper.setEnabled(this, next)
+                    Toast.makeText(
+                        this,
+                        "Floating Caller ID Banner ${if (next) "enabled" else "disabled"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    renderSecurityTab()
+                }
             }
         )
 
