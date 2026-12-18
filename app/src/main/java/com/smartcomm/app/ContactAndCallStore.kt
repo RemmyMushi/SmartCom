@@ -9,6 +9,9 @@ import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
 import androidx.core.content.ContextCompat
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class CallRecord(
     val number: String,
@@ -38,20 +41,63 @@ object ContactAndCallStore {
     private const val PREFS_ACCOUNT = "smartcomm_account_prefs"
     private const val PREFS_HIDDEN_CALLS = "smartcomm_hidden_calls"
 
+    private const val CONTACTS_CACHE_TTL_MS = 60_000L
+    private const val CALL_LOGS_CACHE_TTL_MS = 15_000L
+    private const val SMS_SYNC_MIN_INTERVAL_MS = 10_000L
+
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val smsSyncRunning = AtomicBoolean(false)
+    private val contactNameCache = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var cachedLinkedGmail: String? = null
+
+    @Volatile
+    private var cachedContacts: List<ContactEntry>? = null
+
+    @Volatile
+    private var cachedContactsAtMs: Long = 0L
+
+    @Volatile
+    private var cachedCallLogs: List<CallRecord>? = null
+
+    @Volatile
+    private var cachedCallLogsAtMs: Long = 0L
+
+    @Volatile
+    private var lastSmsSyncAtMs: Long = 0L
+
+    fun invalidateCallLogCache() {
+        cachedCallLogs = null
+        cachedCallLogsAtMs = 0L
+    }
+
+    fun invalidateContactsCache() {
+        cachedContacts = null
+        cachedContactsAtMs = 0L
+        contactNameCache.clear()
+    }
+
     fun saveLinkedGmail(context: Context, email: String): Boolean {
-        val encrypted = SecurityVault.encryptStrict(email.trim()) ?: return false
+        val clean = email.trim()
+        val encrypted = SecurityVault.encryptStrict(clean) ?: return false
         context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
             .edit()
             .putString("linked_gmail", encrypted)
             .putBoolean("gmail_prompted_v220", true)
             .apply()
+        cachedLinkedGmail = clean
+        invalidateContactsCache()
         return true
     }
 
     fun getLinkedGmail(context: Context): String {
+        cachedLinkedGmail?.let { return it }
         val raw = context.getSharedPreferences(PREFS_ACCOUNT, Context.MODE_PRIVATE)
             .getString("linked_gmail", "") ?: ""
-        return SecurityVault.decrypt(raw).trim()
+        val dec = SecurityVault.decrypt(raw).trim()
+        cachedLinkedGmail = dec
+        return dec
     }
 
     fun hasPromptedGmailSetup(context: Context): Boolean =
@@ -74,12 +120,16 @@ object ContactAndCallStore {
 
     fun resolveContactName(context: Context, rawNumber: String): String {
         if (rawNumber.isBlank()) return "Unknown"
+        val key = normalizeNumber(rawNumber)
+        contactNameCache[key]?.let { cached ->
+            return if (cached.isNotEmpty()) cached else rawNumber
+        }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
             != PackageManager.PERMISSION_GRANTED
         ) {
             return rawNumber
         }
-        return try {
+        val resolved = try {
             val uri = Uri.withAppendedPath(
                 ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
                 Uri.encode(rawNumber)
@@ -92,14 +142,16 @@ object ContactAndCallStore {
                 null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    cursor.getString(0)?.takeIf { it.isNotBlank() } ?: rawNumber
+                    cursor.getString(0)?.takeIf { it.isNotBlank() } ?: ""
                 } else {
-                    rawNumber
+                    ""
                 }
-            } ?: rawNumber
+            } ?: ""
         } catch (_: Exception) {
-            rawNumber
+            ""
         }
+        contactNameCache[key] = resolved
+        return if (resolved.isNotEmpty()) resolved else rawNumber
     }
 
     fun isSavedInContacts(context: Context, rawNumber: String): Boolean {
@@ -108,11 +160,7 @@ object ContactAndCallStore {
         return resolved != rawNumber && resolved != "Unknown"
     }
 
-    fun getAllContacts(
-        context: Context,
-        query: String = "",
-        starredOnly: Boolean = false
-    ): List<ContactEntry> {
+    private fun loadAllContactsUncached(context: Context): List<ContactEntry> {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -130,17 +178,16 @@ object ContactAndCallStore {
                     ContactsContract.RawContacts.ACCOUNT_NAME,
                     ContactsContract.CommonDataKinds.Phone.STARRED
                 )
-                val selParts = mutableListOf<String>()
-                val selArgs = mutableListOf<String>()
-                if (!accountFilter.isNullOrBlank()) {
-                    selParts.add("${ContactsContract.RawContacts.ACCOUNT_NAME} = ?")
-                    selArgs.add(accountFilter)
+                val selection = if (!accountFilter.isNullOrBlank()) {
+                    "${ContactsContract.RawContacts.ACCOUNT_NAME} = ?"
+                } else {
+                    null
                 }
-                if (starredOnly) {
-                    selParts.add("${ContactsContract.CommonDataKinds.Phone.STARRED} = 1")
+                val selectionArgs = if (!accountFilter.isNullOrBlank()) {
+                    arrayOf(accountFilter)
+                } else {
+                    null
                 }
-                val selection = if (selParts.isEmpty()) null else selParts.joinToString(" AND ")
-                val selectionArgs = if (selArgs.isEmpty()) null else selArgs.toTypedArray()
 
                 context.contentResolver.query(
                     ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
@@ -149,8 +196,6 @@ object ContactAndCallStore {
                     selectionArgs,
                     "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} COLLATE NOCASE ASC"
                 )?.use { cursor ->
-                    val q = query.trim()
-                    val qDigits = q.filter { it.isDigit() }
                     while (cursor.moveToNext()) {
                         val name = cursor.getString(0)?.trim().orEmpty()
                         val number = cursor.getString(1)?.trim().orEmpty()
@@ -158,24 +203,21 @@ object ContactAndCallStore {
                         val starred = cursor.getInt(3) == 1
                         if (number.isBlank()) continue
 
-                        val matches = q.isBlank() ||
-                            name.contains(q, ignoreCase = true) ||
-                            number.contains(q, ignoreCase = true) ||
-                            (qDigits.isNotBlank() && number.filter { it.isDigit() }.contains(qDigits))
-
-                        if (matches) {
-                            val dedupeKey = normalizeNumber(number)
-                            val existing = results[dedupeKey]
-                            if (existing == null) {
-                                results[dedupeKey] = ContactEntry(
-                                    name = name.ifBlank { number },
-                                    number = number,
-                                    accountName = account,
-                                    isStarred = starred
-                                )
-                            } else if (starred && !existing.isStarred) {
-                                results[dedupeKey] = existing.copy(isStarred = true)
-                            }
+                        val dedupeKey = normalizeNumber(number)
+                        val display = name.ifBlank { number }
+                        if (name.isNotBlank()) {
+                            contactNameCache[dedupeKey] = name
+                        }
+                        val existing = results[dedupeKey]
+                        if (existing == null) {
+                            results[dedupeKey] = ContactEntry(
+                                name = display,
+                                number = number,
+                                accountName = account,
+                                isStarred = starred
+                            )
+                        } else if (starred && !existing.isStarred) {
+                            results[dedupeKey] = existing.copy(isStarred = true)
                         }
                     }
                 }
@@ -188,7 +230,32 @@ object ContactAndCallStore {
         }
         runQuery(null)
 
-        return results.values.sortedBy { it.name.lowercase() }
+        val sorted = results.values.sortedBy { it.name.lowercase() }
+        cachedContacts = sorted
+        cachedContactsAtMs = System.currentTimeMillis()
+        return sorted
+    }
+
+    fun getAllContacts(
+        context: Context,
+        query: String = "",
+        starredOnly: Boolean = false
+    ): List<ContactEntry> {
+        val now = System.currentTimeMillis()
+        val base = cachedContacts?.takeIf { now - cachedContactsAtMs < CONTACTS_CACHE_TTL_MS }
+            ?: loadAllContactsUncached(context)
+
+        val q = query.trim()
+        val qDigits = q.filter { it.isDigit() }
+        if (q.isEmpty() && !starredOnly) return base
+
+        return base.filter { entry ->
+            if (starredOnly && !entry.isStarred) return@filter false
+            if (q.isEmpty()) return@filter true
+            entry.name.contains(q, ignoreCase = true) ||
+                entry.number.contains(q, ignoreCase = true) ||
+                (qDigits.isNotEmpty() && entry.number.filter { it.isDigit() }.contains(qDigits))
+        }
     }
 
     fun getSyncedContacts(
@@ -255,6 +322,8 @@ object ContactAndCallStore {
             )
 
             context.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            invalidateContactsCache()
+            contactNameCache[normalizeNumber(number)] = name.trim()
             true
         } catch (_: Exception) {
             false
@@ -295,14 +364,19 @@ object ContactAndCallStore {
             context.getSharedPreferences(PREFS_HIDDEN_CALLS, Context.MODE_PRIVATE)
                 .edit().putStringSet("hidden", hidden).apply()
         }
+        invalidateCallLogCache()
         return systemDeleted
     }
 
-    fun getCallLogs(context: Context, filterType: Int? = null): List<CallRecord> {
+    private fun loadCallLogsUncached(context: Context): List<CallRecord> {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG)
             != PackageManager.PERMISSION_GRANTED
         ) {
             return emptyList()
+        }
+        // Warm contact name cache once if empty so resolving names avoids N+1 ContentResolver IPCs
+        if (contactNameCache.isEmpty()) {
+            getAllContacts(context)
         }
         val hiddenKeys = getHiddenCallKeys(context)
         val list = mutableListOf<CallRecord>()
@@ -323,15 +397,19 @@ object ContactAndCallStore {
                 "${CallLog.Calls.DATE} DESC"
             )?.use { cursor ->
                 var count = 0
-                while (cursor.moveToNext() && count < 200) {
+                while (cursor.moveToNext() && count < 150) {
                     val id = cursor.getLong(0)
                     val num = cursor.getString(1) ?: continue
                     val cached = cursor.getString(2)
                     val type = cursor.getInt(3)
                     val date = cursor.getLong(4)
                     val dur = cursor.getLong(5)
-                    if (filterType != null && type != filterType) continue
-                    val resolved = if (!cached.isNullOrBlank()) cached else resolveContactName(context, num)
+                    val resolved = if (!cached.isNullOrBlank()) {
+                        contactNameCache.putIfAbsent(normalizeNumber(num), cached)
+                        cached
+                    } else {
+                        resolveContactName(context, num)
+                    }
                     val record = CallRecord(num, resolved, type, date, dur, id)
                     if (hiddenKeys.contains(callHiddenKey(record))) continue
                     list.add(record)
@@ -340,7 +418,16 @@ object ContactAndCallStore {
             }
         } catch (_: Exception) {
         }
+        cachedCallLogs = list
+        cachedCallLogsAtMs = System.currentTimeMillis()
         return list
+    }
+
+    fun getCallLogs(context: Context, filterType: Int? = null): List<CallRecord> {
+        val now = System.currentTimeMillis()
+        val all = cachedCallLogs?.takeIf { now - cachedCallLogsAtMs < CALL_LOGS_CACHE_TTL_MS }
+            ?: loadCallLogsUncached(context)
+        return if (filterType == null) all else all.filter { it.type == filterType }
     }
 
     fun getCallLogsForNumber(context: Context, number: String): List<CallRecord> {
@@ -348,8 +435,7 @@ object ContactAndCallStore {
         return getCallLogs(context).filter { normalizeNumber(it.number) == targetKey }
     }
 
-    fun getFrequentContacts(context: Context, limit: Int = 8): List<Pair<String, String>> {
-        val logs = getCallLogs(context)
+    fun getFrequentContactsFromLogs(logs: List<CallRecord>, limit: Int = 8): List<Pair<String, String>> {
         val seen = LinkedHashMap<String, Pair<String, String>>()
         for (rec in logs) {
             val key = normalizeNumber(rec.number)
@@ -361,73 +447,93 @@ object ContactAndCallStore {
         return seen.values.toList()
     }
 
+    fun getFrequentContacts(context: Context, limit: Int = 8): List<Pair<String, String>> =
+        getFrequentContactsFromLogs(getCallLogs(context), limit)
+
+    // Runs non-blocking on a background thread and throttles to avoid UI freezes on tab switches
     fun syncSystemSmsIfNeeded(context: Context) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS)
             != PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
-        try {
-            val existing = MessageStore.getMessages(context).toMutableList()
-            val existingKeys = existing.map {
-                "${normalizeNumber(it.sender)}_${it.timestamp / 3000}_${it.body.take(24)}"
-            }.toMutableSet()
+        val now = System.currentTimeMillis()
+        if (now - lastSmsSyncAtMs < SMS_SYNC_MIN_INTERVAL_MS) return
+        if (!smsSyncRunning.compareAndSet(false, true)) return
 
-            var changed = false
-            val projection = arrayOf(
-                Telephony.Sms.ADDRESS,
-                Telephony.Sms.BODY,
-                Telephony.Sms.TYPE,
-                Telephony.Sms.DATE,
-                Telephony.Sms.SUBSCRIPTION_ID
-            )
-            context.contentResolver.query(
-                Telephony.Sms.CONTENT_URI,
-                projection,
-                null,
-                null,
-                "${Telephony.Sms.DATE} DESC"
-            )?.use { cursor ->
-                val subColIdx = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
-                var count = 0
-                while (cursor.moveToNext() && count < 100) {
-                    val address = cursor.getString(0) ?: continue
-                    val body = cursor.getString(1) ?: ""
-                    val type = cursor.getInt(2)
-                    val date = cursor.getLong(3)
-                    val subId = if (subColIdx >= 0) cursor.getInt(subColIdx) else -1
+        val appCtx = context.applicationContext
+        bgExecutor.execute {
+            try {
+                lastSmsSyncAtMs = System.currentTimeMillis()
+                val existing = MessageStore.getMessages(appCtx).toMutableList()
+                val existingKeys = existing.map {
+                    MessageStore.messageFingerprint(it.sender, it.timestamp, it.body)
+                }.toMutableSet()
 
-                    val deletedAt = MessageStore.getDeletedTimestamp(context, address)
-                    if (deletedAt > 0L && date <= deletedAt) {
-                        count++
-                        continue
-                    }
+                var changed = false
+                val projection = arrayOf(
+                    Telephony.Sms.ADDRESS,
+                    Telephony.Sms.BODY,
+                    Telephony.Sms.TYPE,
+                    Telephony.Sms.DATE,
+                    Telephony.Sms.SUBSCRIPTION_ID
+                )
+                appCtx.contentResolver.query(
+                    Telephony.Sms.CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${Telephony.Sms.DATE} DESC"
+                )?.use { cursor ->
+                    val subColIdx = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+                    var count = 0
+                    while (cursor.moveToNext() && count < 100) {
+                        val address = cursor.getString(0) ?: continue
+                        val body = cursor.getString(1) ?: ""
+                        val type = cursor.getInt(2)
+                        val date = cursor.getLong(3)
+                        val subId = if (subColIdx >= 0) cursor.getInt(subColIdx) else -1
 
-                    val isIncoming = (type == Telephony.Sms.MESSAGE_TYPE_INBOX)
-                    val key = "${normalizeNumber(address)}_${date / 3000}_${body.take(24)}"
-                    if (!existingKeys.contains(key)) {
-                        existingKeys.add(key)
-                        existing.add(
-                            ChatMessage(
-                                sender = address,
-                                body = body,
-                                isIncoming = isIncoming,
-                                timestamp = date,
-                                hasMedia = false,
-                                status = if (isIncoming) MessageStatus.READ else MessageStatus.DISPATCHED,
-                                subscriptionId = subId
+                        val deletedAt = MessageStore.getDeletedTimestamp(appCtx, address)
+                        if (deletedAt > 0L && date <= deletedAt) {
+                            count++
+                            continue
+                        }
+
+                        if (MessageStore.isMessageDeleted(appCtx, address, date, body)) {
+                            count++
+                            continue
+                        }
+
+                        val isIncoming = (type == Telephony.Sms.MESSAGE_TYPE_INBOX)
+                        val key = MessageStore.messageFingerprint(address, date, body)
+                        if (!existingKeys.contains(key)) {
+                            existingKeys.add(key)
+                            existing.add(
+                                ChatMessage(
+                                    sender = address,
+                                    body = body,
+                                    isIncoming = isIncoming,
+                                    timestamp = date,
+                                    hasMedia = MediaRelayHelper.isMediaMessage(body),
+                                    status = if (isIncoming) MessageStatus.READ else MessageStatus.DISPATCHED,
+                                    subscriptionId = subId
+                                )
                             )
-                        )
-                        changed = true
+                            changed = true
+                        }
+                        count++
                     }
-                    count++
                 }
+                if (changed) {
+                    existing.sortByDescending { it.timestamp }
+                    MessageStore.saveAllMessages(appCtx, existing.take(400))
+                    SmartRouter.notifyUi(appCtx)
+                }
+            } catch (_: Exception) {
+            } finally {
+                smsSyncRunning.set(false)
             }
-            if (changed) {
-                existing.sortByDescending { it.timestamp }
-                MessageStore.saveAllMessages(context, existing.take(400))
-            }
-        } catch (_: Exception) {
         }
     }
 }

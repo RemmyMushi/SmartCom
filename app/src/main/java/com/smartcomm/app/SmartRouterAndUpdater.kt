@@ -24,6 +24,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 object MessageStatus {
@@ -57,13 +58,55 @@ data class SmsGroup(
 object MessageStore {
     private const val PREFS = "smartcomm_prefs"
     private const val PREFS_DELETED = "smartcomm_deleted_threads"
+    private const val PREFS_DELETED_MSGS = "smartcomm_deleted_single_msgs"
     private val gson = Gson()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var cachedMessages: List<ChatMessage>? = null
+
+    @Volatile
+    private var cachedGroups: List<SmsGroup>? = null
+
+    @Volatile
+    private var cachedDeletedMsgKeys: MutableSet<String>? = null
+
+    @Volatile
+    private var cachedCallerUrl: String? = null
+
+    @Volatile
+    private var cachedCallerKey: String? = null
+
+    fun messageFingerprint(sender: String, timestamp: Long, body: String): String =
+        "${ContactAndCallStore.normalizeNumber(sender)}_${timestamp / 3000}_${body.take(24)}"
+
+    @Synchronized
+    private fun getDeletedMsgKeys(context: Context): MutableSet<String> {
+        cachedDeletedMsgKeys?.let { return it }
+        val loaded = context.getSharedPreferences(PREFS_DELETED_MSGS, Context.MODE_PRIVATE)
+            .getStringSet("keys", emptySet())
+            ?.toMutableSet()
+            ?: mutableSetOf()
+        cachedDeletedMsgKeys = loaded
+        return loaded
+    }
+
+    @Synchronized
+    fun isMessageDeleted(context: Context, sender: String, timestamp: Long, body: String): Boolean {
+        val fp = messageFingerprint(sender, timestamp, body)
+        return getDeletedMsgKeys(context).contains(fp)
+    }
 
     @Synchronized
     fun saveAllMessages(context: Context, list: List<ChatMessage>) {
-        val encrypted = SecurityVault.encryptStrict(gson.toJson(list)) ?: return
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("messages", encrypted).apply()
+        val snapshot = list.toList()
+        cachedMessages = snapshot
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            val encrypted = SecurityVault.encryptStrict(gson.toJson(snapshot)) ?: return@execute
+            appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString("messages", encrypted).apply()
+        }
     }
 
     @Synchronized
@@ -77,49 +120,126 @@ object MessageStore {
 
     @Synchronized
     fun getMessages(context: Context): List<ChatMessage> {
+        cachedMessages?.let { return it }
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString("messages", null) ?: return emptyList()
+            .getString("messages", null)
+        if (raw == null) {
+            cachedMessages = emptyList()
+            return emptyList()
+        }
         val json = SecurityVault.decrypt(raw)
-        if (json.isBlank()) return emptyList()
-        return try {
+        if (json.isBlank()) {
+            cachedMessages = emptyList()
+            return emptyList()
+        }
+        val parsed: List<ChatMessage> = try {
             val type = object : TypeToken<List<ChatMessage>>() {}.type
             gson.fromJson(json, type) ?: emptyList()
         } catch (_: Exception) {
             emptyList()
         }
+        cachedMessages = parsed
+        return parsed
+    }
+
+    @Synchronized
+    fun deleteSingleMessage(context: Context, msg: ChatMessage) {
+        val remaining = getMessages(context).filter { it.id != msg.id }
+        saveAllMessages(context, remaining)
+
+        val keys = getDeletedMsgKeys(context)
+        keys.add(messageFingerprint(msg.sender, msg.timestamp, msg.body))
+        val trimmedKeys = if (keys.size > 500) {
+            keys.toList().takeLast(500).toMutableSet()
+        } else {
+            keys
+        }
+        cachedDeletedMsgKeys = trimmedKeys
+        val keysSnapshot = trimmedKeys.toSet()
+
+        val appCtx = context.applicationContext
+        val targetKey = ContactAndCallStore.normalizeNumber(msg.sender)
+        ioExecutor.execute {
+            appCtx.getSharedPreferences(PREFS_DELETED_MSGS, Context.MODE_PRIVATE)
+                .edit().putStringSet("keys", keysSnapshot).apply()
+
+            MediaRelayHelper.deleteCachedFilesForMessage(appCtx, msg.id)
+
+            try {
+                appCtx.contentResolver.query(
+                    Telephony.Sms.CONTENT_URI,
+                    arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS, Telephony.Sms.DATE, Telephony.Sms.BODY),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val addr = cursor.getString(1) ?: continue
+                        val date = cursor.getLong(2)
+                        val body = cursor.getString(3) ?: ""
+                        if (ContactAndCallStore.normalizeNumber(addr) == targetKey &&
+                            kotlin.math.abs(date - msg.timestamp) <= 15_000L &&
+                            body == msg.body
+                        ) {
+                            appCtx.contentResolver.delete(
+                                Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, id.toString()),
+                                null,
+                                null
+                            )
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        SmartRouter.cancelRetryIfNoPending(context)
+        SmartRouter.notifyUi(context)
     }
 
     @Synchronized
     fun deleteConversation(context: Context, number: String) {
         val targetKey = ContactAndCallStore.normalizeNumber(number)
-        val remaining = getMessages(context)
+        val allMsgs = getMessages(context)
+        val toDeleteIds = allMsgs
+            .filter { ContactAndCallStore.normalizeNumber(it.sender) == targetKey }
+            .map { it.id }
+        val remaining = allMsgs
             .filter { ContactAndCallStore.normalizeNumber(it.sender) != targetKey }
         saveAllMessages(context, remaining)
 
         context.getSharedPreferences(PREFS_DELETED, Context.MODE_PRIVATE)
             .edit().putLong("del_$targetKey", System.currentTimeMillis()).apply()
 
-        try {
-            context.contentResolver.query(
-                Telephony.Sms.CONTENT_URI,
-                arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(0)
-                    val addr = cursor.getString(1) ?: continue
-                    if (ContactAndCallStore.normalizeNumber(addr) == targetKey) {
-                        context.contentResolver.delete(
-                            Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, id.toString()),
-                            null,
-                            null
-                        )
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            for (msgId in toDeleteIds) {
+                MediaRelayHelper.deleteCachedFilesForMessage(appCtx, msgId)
+            }
+            try {
+                appCtx.contentResolver.query(
+                    Telephony.Sms.CONTENT_URI,
+                    arrayOf(Telephony.Sms._ID, Telephony.Sms.ADDRESS),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val addr = cursor.getString(1) ?: continue
+                        if (ContactAndCallStore.normalizeNumber(addr) == targetKey) {
+                            appCtx.contentResolver.delete(
+                                Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, id.toString()),
+                                null,
+                                null
+                            )
+                        }
                     }
                 }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
 
         MessageNotifications.cancelForContact(context, number)
@@ -199,46 +319,73 @@ object MessageStore {
 
     @Synchronized
     fun saveGroups(context: Context, groups: List<SmsGroup>) {
-        val encrypted = SecurityVault.encryptStrict(gson.toJson(groups)) ?: return
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("groups", encrypted).apply()
+        val snapshot = groups.map { it.copy(recipients = it.recipients.toMutableList()) }
+        cachedGroups = snapshot
+        val appCtx = context.applicationContext
+        ioExecutor.execute {
+            val encrypted = SecurityVault.encryptStrict(gson.toJson(snapshot)) ?: return@execute
+            appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString("groups", encrypted).apply()
+        }
     }
 
     @Synchronized
     fun getGroups(context: Context): MutableList<SmsGroup> {
+        cachedGroups?.let { cached ->
+            return cached.map { it.copy(recipients = it.recipients.toMutableList()) }.toMutableList()
+        }
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString("groups", null) ?: return mutableListOf()
+            .getString("groups", null)
+        if (raw == null) {
+            cachedGroups = emptyList()
+            return mutableListOf()
+        }
         val json = SecurityVault.decrypt(raw)
-        if (json.isBlank()) return mutableListOf()
-        return try {
+        if (json.isBlank()) {
+            cachedGroups = emptyList()
+            return mutableListOf()
+        }
+        val parsed: MutableList<SmsGroup> = try {
             val type = object : TypeToken<MutableList<SmsGroup>>() {}.type
             gson.fromJson(json, type) ?: mutableListOf()
         } catch (_: Exception) {
             mutableListOf()
         }
+        cachedGroups = parsed.map { it.copy(recipients = it.recipients.toMutableList()) }
+        return parsed
     }
 
     fun saveCallerApi(context: Context, url: String, key: String): Boolean {
-        val encUrl = SecurityVault.encryptStrict(url.trim()) ?: return false
-        val encKey = SecurityVault.encryptStrict(key.trim()) ?: return false
+        val cleanUrl = url.trim()
+        val cleanKey = key.trim()
+        val encUrl = SecurityVault.encryptStrict(cleanUrl) ?: return false
+        val encKey = SecurityVault.encryptStrict(cleanKey) ?: return false
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString("caller_url", encUrl)
             .putString("caller_key", encKey)
             .apply()
+        cachedCallerUrl = cleanUrl
+        cachedCallerKey = cleanKey
         return true
     }
 
     fun getCallerApiUrl(context: Context): String {
+        cachedCallerUrl?.let { return it }
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("caller_url", "") ?: ""
-        return SecurityVault.decrypt(raw)
+        val dec = SecurityVault.decrypt(raw)
+        cachedCallerUrl = dec
+        return dec
     }
 
     fun getCallerApiKey(context: Context): String {
+        cachedCallerKey?.let { return it }
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("caller_key", "") ?: ""
-        return SecurityVault.decrypt(raw)
+        val dec = SecurityVault.decrypt(raw)
+        cachedCallerKey = dec
+        return dec
     }
 }
 
@@ -321,7 +468,8 @@ object SmartRouter {
                 fileName = fileName,
                 mimeType = resolvedMime,
                 caption = rawFormatted,
-                cachedFile = cachedFile
+                cachedFile = cachedFile,
+                silent = false
             )
             return
         }
@@ -338,7 +486,7 @@ object SmartRouter {
         )
     }
 
-    fun retryMediaMessage(context: Context, msg: ChatMessage) {
+    fun retryMediaMessage(context: Context, msg: ChatMessage, silent: Boolean = false) {
         val parsed = MediaRelayHelper.parsePayload(msg.body)
         if (parsed == null) {
             sendMessage(context, msg.sender, msg.body, null, null, msg.id, msg.subscriptionId)
@@ -361,7 +509,9 @@ object SmartRouter {
 
         val cachedFile = MediaRelayHelper.findCachedFile(context, msg.id, parsed.fileName)
         if (cachedFile == null) {
-            postToast(context, "Original attachment file is no longer in cache")
+            if (!silent) {
+                postToast(context, "Original attachment file is no longer in cache")
+            }
             return
         }
 
@@ -377,7 +527,8 @@ object SmartRouter {
             fileName = parsed.fileName,
             mimeType = mime,
             caption = parsed.caption,
-            cachedFile = cachedFile
+            cachedFile = cachedFile,
+            silent = silent
         )
     }
 
@@ -392,18 +543,23 @@ object SmartRouter {
         fileName: String,
         mimeType: String,
         caption: String,
-        cachedFile: File
+        cachedFile: File,
+        silent: Boolean
     ) {
         Thread {
             if (!MediaRelayHelper.isRelayConfigured(context)) {
-                postToast(context, "Attachment saved locally — waiting for media service.")
+                if (!silent) {
+                    postToast(context, "Attachment saved locally — waiting for media service.")
+                }
                 notifyUi(context)
                 return@Thread
             }
 
             if (!MediaRelayHelper.isDataAvailable(context)) {
                 scheduleRetryInFiveMinutes(context)
-                postToast(context, "No internet data — queued to send automatically when data returns")
+                if (!silent) {
+                    postToast(context, "No internet data — queued to send automatically when data returns")
+                }
                 notifyUi(context)
                 return@Thread
             }
@@ -411,7 +567,10 @@ object SmartRouter {
             val remoteUrl = MediaRelayHelper.uploadFileOverData(context, cachedFile, mimeType, fileName)
             if (remoteUrl.isNullOrBlank()) {
                 scheduleRetryInFiveMinutes(context)
-                postToast(context, "Upload paused — will retry automatically when data is stable")
+                if (!silent) {
+                    val detail = MediaRelayHelper.lastUploadError.ifBlank { "will retry automatically" }
+                    postToast(context, "Upload paused ($detail)")
+                }
                 notifyUi(context)
                 return@Thread
             }
@@ -603,7 +762,7 @@ class SmsRetryWorker(appContext: Context, params: WorkerParameters) :
 
         for (msg in pending) {
             if (msg.hasMedia) {
-                SmartRouter.retryMediaMessage(applicationContext, msg)
+                SmartRouter.retryMediaMessage(applicationContext, msg, silent = true)
             } else {
                 SmartRouter.sendMessage(
                     context = applicationContext,
@@ -640,16 +799,20 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.5.1"
+    const val CURRENT_VERSION = "2.5.2"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
+    // Manual, optional update check — only runs when the user taps "Check for Updates"
     fun checkForForceUpdate(activity: Activity, showUpToDateToast: Boolean = false) {
+        if (showUpToDateToast) {
+            Toast.makeText(activity, "Checking for updates...", Toast.LENGTH_SHORT).show()
+        }
         Thread {
             try {
                 val conn = URL(RELEASES_API).openConnection() as HttpURLConnection
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
-                conn.connectTimeout = 5000
-                conn.readTimeout = 5000
+                conn.connectTimeout = 6000
+                conn.readTimeout = 6000
                 if (conn.responseCode != 200) {
                     if (showUpToDateToast) {
                         activity.runOnUiThread {
@@ -690,14 +853,15 @@ object ForceUpdater {
                 }
 
                 activity.runOnUiThread {
-                    if (!activity.isFinishing) {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
                         AlertDialog.Builder(activity)
                             .setTitle("Update Available (v$latestTag)")
-                            .setMessage("A new version of SmartComm is ready to install.")
-                            .setCancelable(false)
+                            .setMessage("SmartComm v$latestTag is ready to install. You can update now or stay on v$CURRENT_VERSION.")
+                            .setCancelable(true)
                             .setPositiveButton("Update Now") { _, _ ->
                                 downloadVerifyAndInstall(activity, apkUrl, shaUrl)
                             }
+                            .setNegativeButton("Later", null)
                             .show()
                     }
                 }
@@ -787,7 +951,7 @@ object ForceUpdater {
 
     private fun showBlockedDialog(activity: Activity, reason: String) {
         activity.runOnUiThread {
-            if (!activity.isFinishing) {
+            if (!activity.isFinishing && !activity.isDestroyed) {
                 AlertDialog.Builder(activity)
                     .setTitle("Update Blocked")
                     .setMessage(reason)
@@ -797,4 +961,3 @@ object ForceUpdater {
         }
     }
 }
-// END OF SmartRouterAndUpdater.kt

@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.text.InputType
 import android.text.Layout
 import android.text.util.Linkify
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -39,6 +40,7 @@ import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class ChatActivity : AppCompatActivity() {
 
@@ -48,6 +50,12 @@ class ChatActivity : AppCompatActivity() {
         const val EXTRA_SUB_ID = "extra_sub_id"
         private const val PREFS_UI = "smartcomm_chat_ui"
         private const val KEY_FONT_SP = "chat_font_sp"
+        private const val INITIAL_RENDER_LIMIT = 80
+
+        private val imgExecutor = Executors.newFixedThreadPool(2)
+        private val bitmapCache = object : LruCache<String, Bitmap>(8 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+        }
     }
 
     private var contactNumber: String = ""
@@ -60,6 +68,7 @@ class ChatActivity : AppCompatActivity() {
     private var pendingCameraUri: Uri? = null
     private var pendingLocationAction: AttachmentAction? = null
     private var chatFontSizeSp: Float = 15f
+    private var showAllOlderMessages: Boolean = false
 
     private val messageTextViews = mutableListOf<TextView>()
     private val activeDownloads = Collections.synchronizedSet(mutableSetOf<String>())
@@ -270,6 +279,7 @@ class ChatActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        showAllOlderMessages = false
         bindIntent(intent)
     }
 
@@ -632,10 +642,34 @@ class ChatActivity : AppCompatActivity() {
             while (maxSide / sample > maxDimPx) {
                 sample *= 2
             }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
             BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun bindBitmapAsync(iv: ImageView, file: File, maxDimPx: Int) {
+        val cacheKey = "${file.absolutePath}_${file.lastModified()}_$maxDimPx"
+        iv.tag = cacheKey
+        val cached = bitmapCache.get(cacheKey)
+        if (cached != null && !cached.isRecycled) {
+            iv.setImageBitmap(cached)
+            return
+        }
+        iv.setBackgroundColor(Color.parseColor("#0F1520"))
+        imgExecutor.execute {
+            val bmp = decodeScaledBitmap(file, maxDimPx) ?: return@execute
+            bitmapCache.put(cacheKey, bmp)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && iv.tag == cacheKey) {
+                    iv.setBackgroundColor(Color.TRANSPARENT)
+                    iv.setImageBitmap(bmp)
+                }
+            }
         }
     }
 
@@ -659,7 +693,7 @@ class ChatActivity : AppCompatActivity() {
         MediaRelayHelper.downloadFileOverData(this, media.remoteUrl, msg.id, media.fileName) { file ->
             activeDownloads.remove(msg.id)
             runOnUiThread {
-                if (file != null) {
+                if (file != null && !isFinishing && !isDestroyed) {
                     renderMessages()
                 }
             }
@@ -669,9 +703,9 @@ class ChatActivity : AppCompatActivity() {
     private fun renderMessages() {
         llContainer.removeAllViews()
         messageTextViews.clear()
-        val messages = MessageStore.getMessagesForContact(this, contactNumber)
+        val allMessages = MessageStore.getMessagesForContact(this, contactNumber)
 
-        if (messages.isEmpty()) {
+        if (allMessages.isEmpty()) {
             val empty = TextView(this).apply {
                 text = "Conversation with $contactName ($contactNumber).\nTap + for photos, videos, documents, contacts, or live location • Pinch to zoom text."
                 setTextColor(Color.parseColor("#8A94A6"))
@@ -686,6 +720,33 @@ class ChatActivity : AppCompatActivity() {
             }
             llContainer.addView(empty)
             return
+        }
+
+        val messages = if (!showAllOlderMessages && allMessages.size > INITIAL_RENDER_LIMIT) {
+            val hiddenCount = allMessages.size - INITIAL_RENDER_LIMIT
+            val btnLoadOlder = TextView(this).apply {
+                text = "Show $hiddenCount older message(s)"
+                setTextColor(Color.parseColor("#80D8FF"))
+                textSize = 12f
+                gravity = Gravity.CENTER
+                background = UiHelpers.makeRoundedDrawable(this@ChatActivity, Color.parseColor("#141C28"), 14)
+                val p = UiHelpers.dp(this@ChatActivity, 10)
+                setPadding(p, p, p, p)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = UiHelpers.dp(this@ChatActivity, 12)
+                }
+                setOnClickListener {
+                    showAllOlderMessages = true
+                    renderMessages()
+                }
+            }
+            llContainer.addView(btnLoadOlder)
+            allMessages.takeLast(INITIAL_RENDER_LIMIT)
+        } else {
+            allMessages
         }
 
         val screenWidth = resources.displayMetrics.widthPixels
@@ -753,22 +814,22 @@ class ChatActivity : AppCompatActivity() {
                 }
 
                 if (cachedFile != null && media.type == "photo") {
-                    val bmp = decodeScaledBitmap(cachedFile, UiHelpers.dp(this, 240))
-                    if (bmp != null) {
-                        val ivPreview = ImageView(this).apply {
-                            setImageBitmap(bmp)
-                            adjustViewBounds = true
-                            scaleType = ImageView.ScaleType.CENTER_CROP
-                            layoutParams = LinearLayout.LayoutParams(
-                                maxTextWidth.coerceAtMost(UiHelpers.dp(this@ChatActivity, 240)),
-                                UiHelpers.dp(this@ChatActivity, 190)
-                            ).apply {
-                                bottomMargin = UiHelpers.dp(this@ChatActivity, 8)
-                            }
-                            setOnClickListener { openCachedMediaFile(cachedFile, media) }
+                    val thumbW = maxTextWidth.coerceAtMost(UiHelpers.dp(this@ChatActivity, 240))
+                    val thumbH = UiHelpers.dp(this@ChatActivity, 190)
+                    val ivPreview = ImageView(this).apply {
+                        adjustViewBounds = true
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        layoutParams = LinearLayout.LayoutParams(thumbW, thumbH).apply {
+                            bottomMargin = UiHelpers.dp(this@ChatActivity, 8)
                         }
-                        bubble.addView(ivPreview)
+                        setOnClickListener { openCachedMediaFile(cachedFile, media) }
+                        setOnLongClickListener {
+                            showMessageActions(msg, display)
+                            true
+                        }
                     }
+                    bindBitmapAsync(ivPreview, cachedFile, thumbW)
+                    bubble.addView(ivPreview)
                 } else {
                     val mediaCard = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -842,6 +903,10 @@ class ChatActivity : AppCompatActivity() {
                             }
                             else -> showMessageActions(msg, display)
                         }
+                    }
+                    mediaCard.setOnLongClickListener {
+                        showMessageActions(msg, display)
+                        true
                     }
                     bubble.addView(mediaCard)
                 }
@@ -958,6 +1023,10 @@ class ChatActivity : AppCompatActivity() {
             }
 
             bubble.setOnClickListener { showMessageActions(msg, display) }
+            bubble.setOnLongClickListener {
+                showMessageActions(msg, display)
+                true
+            }
             outer.addView(bubble)
             llContainer.addView(outer)
         }
@@ -965,9 +1034,31 @@ class ChatActivity : AppCompatActivity() {
         svMessages.post { svMessages.fullScroll(View.FOCUS_DOWN) }
     }
 
+    private fun confirmDeleteMessage(msg: ChatMessage) {
+        val confirmBody = when {
+            !msg.isIncoming && msg.status == MessageStatus.QUEUED_RETRY ->
+                "Delete this unsent message and cancel automatic retries?"
+            !msg.isIncoming ->
+                "Delete this sent message from this conversation on your device?"
+            else ->
+                "Delete this received message from this conversation on your device?"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Delete Message?")
+            .setMessage(confirmBody)
+            .setPositiveButton("Delete") { _, _ ->
+                MessageStore.deleteSingleMessage(this, msg)
+                Toast.makeText(this, "Message deleted", Toast.LENGTH_SHORT).show()
+                renderMessages()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showMessageActions(msg: ChatMessage, display: SmsDisplayResult) {
         val media = if (display.decryptedOk) MediaRelayHelper.parsePayload(display.displayText) else null
-        val options = mutableListOf("Quote & Reply", "Copy Message")
+        val options = mutableListOf("Quote & Reply", "Copy Message", "Delete Message")
         if (display.isEncrypted && !display.decryptedOk) {
             options.add(0, "Enter Shared E2EE Passphrase")
         }
@@ -987,7 +1078,7 @@ class ChatActivity : AppCompatActivity() {
                     "Enter Shared E2EE Passphrase" -> showE2eeSetupDialog()
                     "Retry Sending Now" -> {
                         if (msg.hasMedia) {
-                            SmartRouter.retryMediaMessage(this, msg)
+                            SmartRouter.retryMediaMessage(this, msg, silent = false)
                         } else {
                             SmartRouter.sendMessage(
                                 this,
@@ -1013,9 +1104,9 @@ class ChatActivity : AppCompatActivity() {
                         cm.setPrimaryClip(ClipData.newPlainText("SmartComm Message", copyText))
                         Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
                     }
+                    "Delete Message" -> confirmDeleteMessage(msg)
                 }
             }
             .show()
     }
 }
-// END OF ChatActivity.kt

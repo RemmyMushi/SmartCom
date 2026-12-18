@@ -12,6 +12,8 @@ import android.content.IntentFilter
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.CallLog
 import android.provider.Settings
 import android.provider.Telephony
@@ -39,7 +41,9 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : AppCompatActivity() {
 
@@ -51,11 +55,24 @@ class MainActivity : AppCompatActivity() {
         data class ContactItem(val entry: ContactEntry) : DirectoryRow()
     }
 
+    private data class ThreadUiModel(
+        val thread: ContactThread,
+        val alertBadge: String,
+        val e2eeOn: Boolean,
+        val previewText: String,
+        val isEncrypted: Boolean
+    )
+
     private var activeTab = ActiveTab.CALLS
     private var callSubMode = CallSubMode.HISTORY
     private var callFilter: Int? = null
     private var searchQuery: String = ""
     private var initialIntentHandled = false
+
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val renderGeneration = AtomicLong(0L)
+    private var pendingSearchRunnable: Runnable? = null
 
     private lateinit var etSearch: EditText
     private lateinit var btnQuickAction: TextView
@@ -87,6 +104,8 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         if (!SecurityVault.isSessionLocked(this)) {
+            ContactAndCallStore.invalidateCallLogCache()
+            ContactAndCallStore.invalidateContactsCache()
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
             refreshCurrentTab()
             promptGmailLinkOnFirstLaunchIfNeeded()
@@ -169,7 +188,10 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 searchQuery = s?.toString()?.trim().orEmpty()
-                refreshCurrentTab()
+                pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+                val r = Runnable { refreshCurrentTab() }
+                pendingSearchRunnable = r
+                mainHandler.postDelayed(r, 140L)
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -202,11 +224,15 @@ class MainActivity : AppCompatActivity() {
 
         requestRequiredPermissions()
         scheduleMonthlyGroupsWorker()
-        ForceUpdater.checkForForceUpdate(this)
 
         if (SecurityVault.isSessionLocked(this)) {
             findViewById<View>(android.R.id.content).visibility = View.INVISIBLE
         }
+    }
+
+    override fun onDestroy() {
+        pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -227,6 +253,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+            ContactAndCallStore.invalidateCallLogCache()
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
             if (!initialIntentHandled) {
                 initialIntentHandled = true
@@ -379,216 +406,251 @@ class MainActivity : AppCompatActivity() {
         hsvFilters.visibility = View.VISIBLE
 
         renderCallFilters()
-        renderFrequentContacts()
-        llMainList.removeAllViews()
+        val gen = renderGeneration.incrementAndGet()
+        val querySnap = searchQuery
+        val filterSnap = callFilter
 
-        val allLogs = ContactAndCallStore.getCallLogs(this, callFilter)
-        val filtered = if (searchQuery.isBlank()) {
-            allLogs
-        } else {
-            allLogs.filter {
-                it.name.contains(searchQuery, ignoreCase = true) ||
-                    it.number.contains(searchQuery, ignoreCase = true)
-            }
-        }
-
-        if (searchQuery.isNotBlank()) {
-            val matchedContacts = ContactAndCallStore.getAllContacts(this, searchQuery).take(8)
-            if (matchedContacts.isNotEmpty()) {
-                val tvHeader = TextView(this).apply {
-                    text = "Matching Contacts"
-                    setTextColor(Color.parseColor("#4FC3F7"))
-                    textSize = 13f
-                    setPadding(0, UiHelpers.dp(this@MainActivity, 6), 0, UiHelpers.dp(this@MainActivity, 8))
-                }
-                llMainList.addView(tvHeader)
-                for (entry in matchedContacts) {
-                    llMainList.addView(createContactRowView(entry))
-                }
-            }
-        }
-
-        if (filtered.isEmpty()) {
-            if (searchQuery.isBlank()) {
-                addEmptyMessage(
-                    "No call history shown yet.\nTap the Contacts icon below to browse your full contact list."
-                )
-            }
-            return
-        }
-
-        var currentHeader = ""
-        for (rec in filtered) {
-            val header = UiHelpers.dayGroupHeader(rec.date)
-            if (header != currentHeader) {
-                currentHeader = header
-                val tvHeader = TextView(this).apply {
-                    text = header
-                    setTextColor(Color.parseColor("#8A94A6"))
-                    textSize = 13f
-                    setPadding(0, UiHelpers.dp(this@MainActivity, 12), 0, UiHelpers.dp(this@MainActivity, 8))
-                }
-                llMainList.addView(tvHeader)
-            }
-
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                val vPad = UiHelpers.dp(this@MainActivity, 10)
-                setPadding(0, vPad, 0, vPad)
-                setOnClickListener { openCallerProfile(rec.number, rec.name) }
-            }
-
-            val avatar = TextView(this).apply {
-                text = UiHelpers.initialFor(rec.name)
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                gravity = Gravity.CENTER
-                background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(rec.name))
-                layoutParams = LinearLayout.LayoutParams(
-                    UiHelpers.dp(this@MainActivity, 46),
-                    UiHelpers.dp(this@MainActivity, 46)
-                )
-            }
-
-            val info = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = UiHelpers.dp(this@MainActivity, 12)
-                    marginEnd = UiHelpers.dp(this@MainActivity, 8)
-                }
-            }
-
-            val tvName = TextView(this).apply {
-                text = rec.name
-                setTextColor(Color.WHITE)
-                textSize = 15f
-                isSingleLine = true
-            }
-
-            val (arrow, arrowColor) = when (rec.type) {
-                CallLog.Calls.OUTGOING_TYPE -> Pair("↗", Color.parseColor("#4FC3F7"))
-                CallLog.Calls.INCOMING_TYPE -> Pair("↙", Color.parseColor("#4CAF50"))
-                CallLog.Calls.MISSED_TYPE -> Pair("↙", Color.parseColor("#EF5350"))
-                else -> Pair("•", Color.parseColor("#FFA726"))
-            }
-            val durText = if (rec.type == CallLog.Calls.MISSED_TYPE) {
-                "Missed"
+        bgExecutor.execute {
+            val allLogsUnfiltered = ContactAndCallStore.getCallLogs(applicationContext, null)
+            val freq = ContactAndCallStore.getFrequentContactsFromLogs(allLogsUnfiltered, 8)
+            val typeFiltered = if (filterSnap == null) {
+                allLogsUnfiltered
             } else {
-                UiHelpers.formatDuration(rec.durationSec)
+                allLogsUnfiltered.filter { it.type == filterSnap }
             }
-            val timeText = UiHelpers.formatTimeShort(rec.date)
-            val tvSub = TextView(this).apply {
-                text = if (durText.isNotBlank()) "$arrow  $timeText  •  $durText" else "$arrow  $timeText"
-                setTextColor(arrowColor)
-                textSize = 12f
+            val filtered = if (querySnap.isBlank()) {
+                typeFiltered.take(80)
+            } else {
+                typeFiltered.filter {
+                    it.name.contains(querySnap, ignoreCase = true) ||
+                        it.number.contains(querySnap, ignoreCase = true)
+                }.take(80)
             }
-
-            info.addView(tvName)
-            info.addView(tvSub)
-
-            val btnCallRow = TextView(this).apply {
-                text = "Call"
-                setTextColor(Color.WHITE)
-                textSize = 12f
-                gravity = Gravity.CENTER
-                background = UiHelpers.makeRoundedDrawable(
-                    this@MainActivity,
-                    Color.parseColor("#1A2230"),
-                    16,
-                    Color.parseColor("#2A3548")
-                )
-                setPadding(
-                    UiHelpers.dp(this@MainActivity, 12),
-                    UiHelpers.dp(this@MainActivity, 7),
-                    UiHelpers.dp(this@MainActivity, 12),
-                    UiHelpers.dp(this@MainActivity, 7)
-                )
-                setOnClickListener { UiHelpers.placeCall(this@MainActivity, rec.number) }
+            val matchedContacts = if (querySnap.isNotBlank()) {
+                ContactAndCallStore.getAllContacts(applicationContext, querySnap).take(8)
+            } else {
+                emptyList()
             }
 
-            row.addView(avatar)
-            row.addView(info)
-            row.addView(btnCallRow)
-            llMainList.addView(row)
+            mainHandler.post {
+                if (isFinishing || isDestroyed || renderGeneration.get() != gen || activeTab != ActiveTab.CALLS) {
+                    return@post
+                }
+                renderFrequentContacts(freq)
+                llMainList.removeAllViews()
+
+                if (matchedContacts.isNotEmpty()) {
+                    val tvHeader = TextView(this).apply {
+                        text = "Matching Contacts"
+                        setTextColor(Color.parseColor("#4FC3F7"))
+                        textSize = 13f
+                        setPadding(0, UiHelpers.dp(this@MainActivity, 6), 0, UiHelpers.dp(this@MainActivity, 8))
+                    }
+                    llMainList.addView(tvHeader)
+                    for (entry in matchedContacts) {
+                        llMainList.addView(createContactRowView(entry))
+                    }
+                }
+
+                if (filtered.isEmpty()) {
+                    if (querySnap.isBlank()) {
+                        addEmptyMessage(
+                            "No call history shown yet.\nTap the Contacts icon below to browse your full contact list."
+                        )
+                    }
+                    return@post
+                }
+
+                var currentHeader = ""
+                for (rec in filtered) {
+                    val header = UiHelpers.dayGroupHeader(rec.date)
+                    if (header != currentHeader) {
+                        currentHeader = header
+                        val tvHeader = TextView(this).apply {
+                            text = header
+                            setTextColor(Color.parseColor("#8A94A6"))
+                            textSize = 13f
+                            setPadding(0, UiHelpers.dp(this@MainActivity, 12), 0, UiHelpers.dp(this@MainActivity, 8))
+                        }
+                        llMainList.addView(tvHeader)
+                    }
+
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        val vPad = UiHelpers.dp(this@MainActivity, 10)
+                        setPadding(0, vPad, 0, vPad)
+                        setOnClickListener { openCallerProfile(rec.number, rec.name) }
+                    }
+
+                    val avatar = TextView(this).apply {
+                        text = UiHelpers.initialFor(rec.name)
+                        setTextColor(Color.WHITE)
+                        textSize = 18f
+                        gravity = Gravity.CENTER
+                        background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(rec.name))
+                        layoutParams = LinearLayout.LayoutParams(
+                            UiHelpers.dp(this@MainActivity, 46),
+                            UiHelpers.dp(this@MainActivity, 46)
+                        )
+                    }
+
+                    val info = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = UiHelpers.dp(this@MainActivity, 12)
+                            marginEnd = UiHelpers.dp(this@MainActivity, 8)
+                        }
+                    }
+
+                    val tvName = TextView(this).apply {
+                        text = rec.name
+                        setTextColor(Color.WHITE)
+                        textSize = 15f
+                        isSingleLine = true
+                    }
+
+                    val (arrow, arrowColor) = when (rec.type) {
+                        CallLog.Calls.OUTGOING_TYPE -> Pair("↗", Color.parseColor("#4FC3F7"))
+                        CallLog.Calls.INCOMING_TYPE -> Pair("↙", Color.parseColor("#4CAF50"))
+                        CallLog.Calls.MISSED_TYPE -> Pair("↙", Color.parseColor("#EF5350"))
+                        else -> Pair("•", Color.parseColor("#FFA726"))
+                    }
+                    val durText = if (rec.type == CallLog.Calls.MISSED_TYPE) {
+                        "Missed"
+                    } else {
+                        UiHelpers.formatDuration(rec.durationSec)
+                    }
+                    val timeText = UiHelpers.formatTimeShort(rec.date)
+                    val tvSub = TextView(this).apply {
+                        text = if (durText.isNotBlank()) "$arrow  $timeText  •  $durText" else "$arrow  $timeText"
+                        setTextColor(arrowColor)
+                        textSize = 12f
+                    }
+
+                    info.addView(tvName)
+                    info.addView(tvSub)
+
+                    val btnCallRow = TextView(this).apply {
+                        text = "Call"
+                        setTextColor(Color.WHITE)
+                        textSize = 12f
+                        gravity = Gravity.CENTER
+                        background = UiHelpers.makeRoundedDrawable(
+                            this@MainActivity,
+                            Color.parseColor("#1A2230"),
+                            16,
+                            Color.parseColor("#2A3548")
+                        )
+                        setPadding(
+                            UiHelpers.dp(this@MainActivity, 12),
+                            UiHelpers.dp(this@MainActivity, 7),
+                            UiHelpers.dp(this@MainActivity, 12),
+                            UiHelpers.dp(this@MainActivity, 7)
+                        )
+                        setOnClickListener { UiHelpers.placeCall(this@MainActivity, rec.number) }
+                    }
+
+                    row.addView(avatar)
+                    row.addView(info)
+                    row.addView(btnCallRow)
+                    llMainList.addView(row)
+                }
+            }
         }
     }
 
     private fun renderFullContactsDirectory(favoritesOnly: Boolean) {
-        val contacts = ContactAndCallStore.getAllContacts(this, searchQuery, starredOnly = favoritesOnly)
-        val gmail = ContactAndCallStore.getLinkedGmail(this)
+        val gen = renderGeneration.incrementAndGet()
+        val querySnap = searchQuery
 
-        tvContactsCountHeader.text = when {
-            favoritesOnly -> "Favorite Contacts (${contacts.size})"
-            gmail.isNotBlank() -> "All Contacts (${contacts.size}) • $gmail"
-            else -> "All Contacts (${contacts.size})"
-        }
+        bgExecutor.execute {
+            val contacts = ContactAndCallStore.getAllContacts(
+                applicationContext,
+                querySnap,
+                starredOnly = favoritesOnly
+            )
+            val gmail = ContactAndCallStore.getLinkedGmail(applicationContext)
 
-        val rows = mutableListOf<DirectoryRow>()
-        var lastLetter = ""
-        for (entry in contacts) {
-            val firstChar = entry.name.trim().firstOrNull()?.uppercaseChar()
-            val letter = if (firstChar != null && firstChar.isLetter()) firstChar.toString() else "#"
-            if (letter != lastLetter) {
-                lastLetter = letter
-                rows.add(DirectoryRow.LetterHeader(letter))
-            }
-            rows.add(DirectoryRow.ContactItem(entry))
-        }
-
-        if (rows.isEmpty()) {
-            lvContactsDirectory.adapter = object : BaseAdapter() {
-                override fun getCount(): Int = 1
-                override fun getItem(position: Int): Any = ""
-                override fun getItemId(position: Int): Long = 0L
-                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                    return TextView(this@MainActivity).apply {
-                        text = if (favoritesOnly) {
-                            "No starred favorite contacts yet.\nStar a contact in Google Contacts or tap the middle Contacts icon to view all contacts."
-                        } else {
-                            "No contacts found.\nTap '+ New Contact' above to save one directly to your Gmail."
-                        }
-                        setTextColor(Color.parseColor("#8A94A6"))
-                        textSize = 14f
-                        gravity = Gravity.CENTER
-                        setPadding(
-                            UiHelpers.dp(this@MainActivity, 20),
-                            UiHelpers.dp(this@MainActivity, 44),
-                            UiHelpers.dp(this@MainActivity, 20),
-                            0
-                        )
-                    }
+            val rows = mutableListOf<DirectoryRow>()
+            var lastLetter = ""
+            for (entry in contacts) {
+                val firstChar = entry.name.trim().firstOrNull()?.uppercaseChar()
+                val letter = if (firstChar != null && firstChar.isLetter()) firstChar.toString() else "#"
+                if (letter != lastLetter) {
+                    lastLetter = letter
+                    rows.add(DirectoryRow.LetterHeader(letter))
                 }
+                rows.add(DirectoryRow.ContactItem(entry))
             }
-            return
-        }
 
-        lvContactsDirectory.adapter = object : BaseAdapter() {
-            override fun getCount(): Int = rows.size
-            override fun getItem(position: Int): DirectoryRow = rows[position]
-            override fun getItemId(position: Int): Long = position.toLong()
-            override fun getViewTypeCount(): Int = 2
-            override fun getItemViewType(position: Int): Int =
-                if (rows[position] is DirectoryRow.LetterHeader) 0 else 1
+            mainHandler.post {
+                if (isFinishing || isDestroyed || renderGeneration.get() != gen || activeTab != ActiveTab.CALLS) {
+                    return@post
+                }
 
-            override fun isEnabled(position: Int): Boolean = rows[position] is DirectoryRow.ContactItem
+                tvContactsCountHeader.text = when {
+                    favoritesOnly -> "Favorite Contacts (${contacts.size})"
+                    gmail.isNotBlank() -> "All Contacts (${contacts.size}) • $gmail"
+                    else -> "All Contacts (${contacts.size})"
+                }
 
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                return when (val item = rows[position]) {
-                    is DirectoryRow.LetterHeader -> {
-                        TextView(this@MainActivity).apply {
-                            text = item.letter
-                            setTextColor(Color.parseColor("#4FC3F7"))
-                            textSize = 13f
-                            setPadding(
-                                UiHelpers.dp(this@MainActivity, 4),
-                                UiHelpers.dp(this@MainActivity, 12),
-                                0,
-                                UiHelpers.dp(this@MainActivity, 4)
-                            )
+                if (rows.isEmpty()) {
+                    lvContactsDirectory.adapter = object : BaseAdapter() {
+                        override fun getCount(): Int = 1
+                        override fun getItem(position: Int): Any = ""
+                        override fun getItemId(position: Int): Long = 0L
+                        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                            return TextView(this@MainActivity).apply {
+                                text = if (favoritesOnly) {
+                                    "No starred favorite contacts yet.\nStar a contact in Google Contacts or tap the middle Contacts icon to view all contacts."
+                                } else {
+                                    "No contacts found.\nTap '+ New Contact' above to save one directly to your Gmail."
+                                }
+                                setTextColor(Color.parseColor("#8A94A6"))
+                                textSize = 14f
+                                gravity = Gravity.CENTER
+                                setPadding(
+                                    UiHelpers.dp(this@MainActivity, 20),
+                                    UiHelpers.dp(this@MainActivity, 44),
+                                    UiHelpers.dp(this@MainActivity, 20),
+                                    0
+                                )
+                            }
                         }
                     }
-                    is DirectoryRow.ContactItem -> createContactRowView(item.entry)
+                    return@post
+                }
+
+                lvContactsDirectory.adapter = object : BaseAdapter() {
+                    override fun getCount(): Int = rows.size
+                    override fun getItem(position: Int): DirectoryRow = rows[position]
+                    override fun getItemId(position: Int): Long = position.toLong()
+                    override fun getViewTypeCount(): Int = 2
+                    override fun getItemViewType(position: Int): Int =
+                        if (rows[position] is DirectoryRow.LetterHeader) 0 else 1
+
+                    override fun isEnabled(position: Int): Boolean = rows[position] is DirectoryRow.ContactItem
+
+                    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                        return when (val item = rows[position]) {
+                            is DirectoryRow.LetterHeader -> {
+                                val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
+                                    setTextColor(Color.parseColor("#4FC3F7"))
+                                    textSize = 13f
+                                    setPadding(
+                                        UiHelpers.dp(this@MainActivity, 4),
+                                        UiHelpers.dp(this@MainActivity, 12),
+                                        0,
+                                        UiHelpers.dp(this@MainActivity, 4)
+                                    )
+                                }
+                                tv.text = item.letter
+                                tv
+                            }
+                            is DirectoryRow.ContactItem -> createContactRowView(item.entry)
+                        }
+                    }
                 }
             }
         }
@@ -731,9 +793,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderFrequentContacts() {
+    private fun renderFrequentContacts(freq: List<Pair<String, String>>) {
         llFrequentContacts.removeAllViews()
-        val freq = ContactAndCallStore.getFrequentContacts(this, 8)
         if (freq.isEmpty()) {
             hsvFrequent.visibility = View.GONE
             return
@@ -804,146 +865,169 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderMessagesTab() {
-        llMainList.removeAllViews()
         ContactAndCallStore.syncSystemSmsIfNeeded(this)
-        val allThreads = MessageStore.getThreads(this)
-        val filtered = if (searchQuery.isBlank()) {
-            allThreads
-        } else {
-            allThreads.filter {
-                val preview = formatThreadPreview(
-                    SmsCrypto.resolveForDisplay(this, it.displayNumber, it.lastMessage.body).displayText
+        val gen = renderGeneration.incrementAndGet()
+        val querySnap = searchQuery
+
+        bgExecutor.execute {
+            val allThreads = MessageStore.getThreads(applicationContext)
+            val uiModels = ArrayList<ThreadUiModel>(allThreads.size)
+            for (thread in allThreads) {
+                val previewResolved = SmsCrypto.resolveForDisplay(
+                    applicationContext,
+                    thread.displayNumber,
+                    thread.lastMessage.body
                 )
-                it.displayName.contains(searchQuery, ignoreCase = true) ||
-                    it.displayNumber.contains(searchQuery, ignoreCase = true) ||
-                    preview.contains(searchQuery, ignoreCase = true)
-            }
-        }
-
-        if (filtered.isEmpty()) {
-            addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a chat.\n(Hold any conversation to Delete, Mute, or set Vibrate Only)")
-            return
-        }
-
-        val tip = TextView(this).apply {
-            text = "Hold any conversation to Delete, Mute, or Vibrate Only"
-            setTextColor(Color.parseColor("#6E7A8A"))
-            textSize = 11f
-            setPadding(UiHelpers.dp(this@MainActivity, 4), 0, 0, UiHelpers.dp(this@MainActivity, 8))
-        }
-        llMainList.addView(tip)
-
-        for (thread in filtered) {
-            val alertMode = MessageNotifications.getAlertMode(this, thread.displayNumber)
-            val badge = MessageNotifications.alertBadge(alertMode)
-            val e2eeOn = SmsCrypto.isE2eeEnabled(this, thread.displayNumber)
-            val lockPrefix = if (e2eeOn) "🔒 " else ""
-            val previewResolved = SmsCrypto.resolveForDisplay(this, thread.displayNumber, thread.lastMessage.body)
-            val friendlyPreview = formatThreadPreview(previewResolved.displayText)
-            val previewText = if (previewResolved.isEncrypted && previewResolved.decryptedOk) {
-                "🔒 $friendlyPreview"
-            } else {
-                friendlyPreview
-            }
-
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#11151C"), 14)
-                val pad = UiHelpers.dp(this@MainActivity, 12)
-                setPadding(pad, pad, pad, pad)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
+                val friendlyPreview = formatThreadPreview(previewResolved.displayText)
+                if (querySnap.isNotBlank() &&
+                    !thread.displayName.contains(querySnap, ignoreCase = true) &&
+                    !thread.displayNumber.contains(querySnap, ignoreCase = true) &&
+                    !friendlyPreview.contains(querySnap, ignoreCase = true)
+                ) {
+                    continue
                 }
-                setOnClickListener { openChat(thread.displayNumber, thread.displayName) }
-                setOnLongClickListener {
-                    showConversationOptionsDialog(thread)
-                    true
+                val alertMode = MessageNotifications.getAlertMode(applicationContext, thread.displayNumber)
+                val badge = MessageNotifications.alertBadge(alertMode)
+                val e2eeOn = SmsCrypto.isE2eeEnabled(applicationContext, thread.displayNumber)
+                val previewText = if (previewResolved.isEncrypted && previewResolved.decryptedOk) {
+                    "🔒 $friendlyPreview"
+                } else {
+                    friendlyPreview
                 }
-            }
-
-            val avatar = TextView(this).apply {
-                text = UiHelpers.initialFor(thread.displayName)
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                gravity = Gravity.CENTER
-                background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(thread.displayName))
-                layoutParams = LinearLayout.LayoutParams(
-                    UiHelpers.dp(this@MainActivity, 46),
-                    UiHelpers.dp(this@MainActivity, 46)
+                uiModels.add(
+                    ThreadUiModel(
+                        thread = thread,
+                        alertBadge = badge,
+                        e2eeOn = e2eeOn,
+                        previewText = previewText,
+                        isEncrypted = previewResolved.isEncrypted
+                    )
                 )
-                setOnClickListener { openCallerProfile(thread.displayNumber, thread.displayName) }
             }
 
-            val mid = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = UiHelpers.dp(this@MainActivity, 12)
+            mainHandler.post {
+                if (isFinishing || isDestroyed || renderGeneration.get() != gen || activeTab != ActiveTab.MESSAGES) {
+                    return@post
                 }
-            }
+                llMainList.removeAllViews()
 
-            val topLine = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val tvName = TextView(this).apply {
-                text = "$lockPrefix${thread.displayName}$badge"
-                setTextColor(Color.WHITE)
-                textSize = 15f
-                isSingleLine = true
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val tvTime = TextView(this).apply {
-                text = UiHelpers.formatTimeShort(thread.lastMessage.timestamp)
-                setTextColor(Color.parseColor("#8A94A6"))
-                textSize = 11f
-            }
-            topLine.addView(tvName)
-            topLine.addView(tvTime)
-
-            val bottomLine = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = UiHelpers.dp(this@MainActivity, 4)
+                if (uiModels.isEmpty()) {
+                    addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a chat.\n(Hold any conversation to Delete, Mute, or set Vibrate Only)")
+                    return@post
                 }
-            }
 
-            if (!thread.lastMessage.isIncoming) {
-                val ivTick = ImageView(this).apply {
-                    setImageResource(UiHelpers.statusDrawableRes(thread.lastMessage.status))
-                    layoutParams = LinearLayout.LayoutParams(
-                        UiHelpers.dp(this@MainActivity, 17),
-                        UiHelpers.dp(this@MainActivity, 14)
-                    ).apply {
-                        marginEnd = UiHelpers.dp(this@MainActivity, 5)
+                val tip = TextView(this).apply {
+                    text = "Hold any conversation to Delete, Mute, or Vibrate Only"
+                    setTextColor(Color.parseColor("#6E7A8A"))
+                    textSize = 11f
+                    setPadding(UiHelpers.dp(this@MainActivity, 4), 0, 0, UiHelpers.dp(this@MainActivity, 8))
+                }
+                llMainList.addView(tip)
+
+                for (model in uiModels) {
+                    val thread = model.thread
+                    val lockPrefix = if (model.e2eeOn) "🔒 " else ""
+
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#11151C"), 14)
+                        val pad = UiHelpers.dp(this@MainActivity, 12)
+                        setPadding(pad, pad, pad, pad)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
+                        }
+                        setOnClickListener { openChat(thread.displayNumber, thread.displayName) }
+                        setOnLongClickListener {
+                            showConversationOptionsDialog(thread)
+                            true
+                        }
                     }
+
+                    val avatar = TextView(this).apply {
+                        text = UiHelpers.initialFor(thread.displayName)
+                        setTextColor(Color.WHITE)
+                        textSize = 18f
+                        gravity = Gravity.CENTER
+                        background = UiHelpers.makeCircleDrawable(UiHelpers.avatarColorFor(thread.displayName))
+                        layoutParams = LinearLayout.LayoutParams(
+                            UiHelpers.dp(this@MainActivity, 46),
+                            UiHelpers.dp(this@MainActivity, 46)
+                        )
+                        setOnClickListener { openCallerProfile(thread.displayNumber, thread.displayName) }
+                    }
+
+                    val mid = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = UiHelpers.dp(this@MainActivity, 12)
+                        }
+                    }
+
+                    val topLine = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+
+                    val tvName = TextView(this).apply {
+                        text = "$lockPrefix${thread.displayName}${model.alertBadge}"
+                        setTextColor(Color.WHITE)
+                        textSize = 15f
+                        isSingleLine = true
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+
+                    val tvTime = TextView(this).apply {
+                        text = UiHelpers.formatTimeShort(thread.lastMessage.timestamp)
+                        setTextColor(Color.parseColor("#8A94A6"))
+                        textSize = 11f
+                    }
+                    topLine.addView(tvName)
+                    topLine.addView(tvTime)
+
+                    val bottomLine = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = UiHelpers.dp(this@MainActivity, 4)
+                        }
+                    }
+
+                    if (!thread.lastMessage.isIncoming) {
+                        val ivTick = ImageView(this).apply {
+                            setImageResource(UiHelpers.statusDrawableRes(thread.lastMessage.status))
+                            layoutParams = LinearLayout.LayoutParams(
+                                UiHelpers.dp(this@MainActivity, 17),
+                                UiHelpers.dp(this@MainActivity, 14)
+                            ).apply {
+                                marginEnd = UiHelpers.dp(this@MainActivity, 5)
+                            }
+                        }
+                        bottomLine.addView(ivTick)
+                    }
+
+                    val tvPreview = TextView(this).apply {
+                        text = model.previewText.replace("\n", " ")
+                        setTextColor(if (model.isEncrypted) Color.parseColor("#A5D6A7") else Color.parseColor("#9AA4B2"))
+                        textSize = 13f
+                        isSingleLine = true
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    bottomLine.addView(tvPreview)
+
+                    mid.addView(topLine)
+                    mid.addView(bottomLine)
+                    row.addView(avatar)
+                    row.addView(mid)
+                    llMainList.addView(row)
                 }
-                bottomLine.addView(ivTick)
             }
-
-            val tvPreview = TextView(this).apply {
-                text = previewText.replace("\n", " ")
-                setTextColor(if (previewResolved.isEncrypted) Color.parseColor("#A5D6A7") else Color.parseColor("#9AA4B2"))
-                textSize = 13f
-                isSingleLine = true
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            bottomLine.addView(tvPreview)
-
-            mid.addView(topLine)
-            mid.addView(bottomLine)
-            row.addView(avatar)
-            row.addView(mid)
-            llMainList.addView(row)
         }
     }
 
@@ -1311,7 +1395,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // 5. Default SMS Line (dynamically supports SIM 1, 2, 3, 4, 5, 6+ depending on device lines)
+        // 5. Default SMS Line
         val activeSims = SimManager.getActiveSims(this)
         val smsSimLabel = if (activeSims.isEmpty()) {
             "Default SMS Line: System Default"
@@ -1336,9 +1420,9 @@ class MainActivity : AppCompatActivity() {
         // 7. Set as Default Phone App
         llMainList.addView(createDarkButton("Set as Default Phone App", "#1D6BFF") { requestDefaultDialerRole() })
 
-        // 8. Check for Updates
+        // 8. Check for Updates (Manual, Optional)
         llMainList.addView(
-            createDarkButton("Check for Updates", "#1E2530") {
+            createDarkButton("Check for Updates (v${ForceUpdater.CURRENT_VERSION})", "#1E2530") {
                 ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
             }
         )
@@ -1467,4 +1551,3 @@ class MainActivity : AppCompatActivity() {
         )
     }
 }
-// END OF MainActivity.kt

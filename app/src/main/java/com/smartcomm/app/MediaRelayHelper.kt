@@ -25,6 +25,15 @@ object MediaRelayHelper {
     private const val MAX_UPLOAD_BYTES = 15L * 1024L * 1024L // 15 MB cap per attachment
     private val BUILD_MASK = byteArrayOf(0x53, 0x6D, 0x32, 0x35, 0x7A, 0x4B, 0x19, 0x61)
 
+    @Volatile
+    var lastUploadError: String = ""
+
+    @Volatile
+    private var cachedCustomUrl: String? = null
+
+    @Volatile
+    private var cachedCustomKey: String? = null
+
     private fun decodeBuildConfigSecret(encoded: String): String {
         if (encoded.isBlank()) return ""
         return try {
@@ -39,8 +48,11 @@ object MediaRelayHelper {
         }
     }
 
-    private fun builtInRelayUrl(): String = decodeBuildConfigSecret(BuildConfig.DEFAULT_RELAY_URL_ENC)
-    private fun builtInRelayKey(): String = decodeBuildConfigSecret(BuildConfig.DEFAULT_RELAY_KEY_ENC)
+    private val builtInUrlCache: String by lazy { decodeBuildConfigSecret(BuildConfig.DEFAULT_RELAY_URL_ENC) }
+    private val builtInKeyCache: String by lazy { decodeBuildConfigSecret(BuildConfig.DEFAULT_RELAY_KEY_ENC) }
+
+    private fun builtInRelayUrl(): String = builtInUrlCache
+    private fun builtInRelayKey(): String = builtInKeyCache
 
     fun hasBuiltInRelay(): Boolean = builtInRelayUrl().startsWith("https://")
 
@@ -50,6 +62,8 @@ object MediaRelayHelper {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (cleanUrl.isBlank() && cleanKey.isBlank()) {
             prefs.edit().remove("media_relay_url").remove("media_relay_key").apply()
+            cachedCustomUrl = ""
+            cachedCustomKey = ""
             return true
         }
         val encUrl = SecurityVault.encryptStrict(cleanUrl) ?: return false
@@ -58,19 +72,27 @@ object MediaRelayHelper {
             .putString("media_relay_url", encUrl)
             .putString("media_relay_key", encKey)
             .apply()
+        cachedCustomUrl = cleanUrl
+        cachedCustomKey = cleanKey
         return true
     }
 
     fun getCustomRelayUrl(context: Context): String {
+        cachedCustomUrl?.let { return it }
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("media_relay_url", "") ?: ""
-        return SecurityVault.decrypt(raw).trim()
+        val dec = SecurityVault.decrypt(raw).trim()
+        cachedCustomUrl = dec
+        return dec
     }
 
     fun getCustomRelayKey(context: Context): String {
+        cachedCustomKey?.let { return it }
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("media_relay_key", "") ?: ""
-        return SecurityVault.decrypt(raw).trim()
+        val dec = SecurityVault.decrypt(raw).trim()
+        cachedCustomKey = dec
+        return dec
     }
 
     // Automatically falls back to the built-in global relay so all users can send media out of the box
@@ -156,6 +178,15 @@ object MediaRelayHelper {
         return if (prefixMatch != null && prefixMatch.length() > 0L) prefixMatch else null
     }
 
+    fun deleteCachedFilesForMessage(context: Context, msgId: String) {
+        try {
+            mediaDir(context).listFiles()
+                ?.filter { it.name.startsWith("${msgId}_") }
+                ?.forEach { it.delete() }
+        } catch (_: Exception) {
+        }
+    }
+
     fun uriForCachedFile(context: Context, file: File): Uri =
         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 
@@ -183,8 +214,22 @@ object MediaRelayHelper {
     ): String? {
         val relayUrl = getRelayUrl(context)
         val relayKey = getRelayKey(context)
-        if (!relayUrl.startsWith("https://") || !isDataAvailable(context)) return null
-        if (!file.exists() || file.length() <= 0L || file.length() > MAX_UPLOAD_BYTES) return null
+        if (!relayUrl.startsWith("https://")) {
+            lastUploadError = "Media service not configured"
+            return null
+        }
+        if (!isDataAvailable(context)) {
+            lastUploadError = "No internet connection"
+            return null
+        }
+        if (!file.exists() || file.length() <= 0L) {
+            lastUploadError = "Attachment file unavailable"
+            return null
+        }
+        if (file.length() > MAX_UPLOAD_BYTES) {
+            lastUploadError = "File exceeds 15 MB limit"
+            return null
+        }
 
         return try {
             val conn = URL(relayUrl).openConnection() as HttpURLConnection
@@ -206,7 +251,16 @@ object MediaRelayHelper {
                 }
             }
 
-            if (conn.responseCode !in 200..299) return null
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                lastUploadError = when (code) {
+                    401, 403 -> "Server rejected key (HTTP $code)"
+                    413 -> "File too large (HTTP 413)"
+                    in 500..599 -> "Media server error (HTTP $code)"
+                    else -> "Upload error (HTTP $code)"
+                }
+                return null
+            }
             val responseText = conn.inputStream.bufferedReader().readText().trim()
             val returnedUrl = if (responseText.startsWith("{")) {
                 val json = JSONObject(responseText)
@@ -214,8 +268,15 @@ object MediaRelayHelper {
             } else {
                 responseText
             }
-            if (returnedUrl.startsWith("https://")) returnedUrl else null
-        } catch (_: Exception) {
+            if (returnedUrl.startsWith("https://")) {
+                lastUploadError = ""
+                returnedUrl
+            } else {
+                lastUploadError = "Invalid server response"
+                null
+            }
+        } catch (e: Exception) {
+            lastUploadError = e.javaClass.simpleName
             null
         }
     }
