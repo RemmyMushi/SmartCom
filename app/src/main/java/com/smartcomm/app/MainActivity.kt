@@ -10,6 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
+import android.graphics.Typeface
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -56,17 +61,23 @@ class MainActivity : AppCompatActivity() {
         data class ContactItem(val entry: ContactEntry) : DirectoryRow()
     }
 
+    private enum class MsgFilter { ALL, UNREAD, SNOOZED }
+
     private data class ThreadUiModel(
         val thread: ContactThread,
         val alertBadge: String,
         val e2eeOn: Boolean,
         val previewText: String,
-        val isEncrypted: Boolean
+        val isEncrypted: Boolean,
+        val isUnread: Boolean,
+        val unreadCount: Int,
+        val snoozeUntilMs: Long
     )
 
     private var activeTab = ActiveTab.CALLS
     private var callSubMode = CallSubMode.HISTORY
     private var callFilter: Int? = null
+    private var msgFilter = MsgFilter.ALL
     private var searchQuery: String = ""
     private var initialIntentHandled = false
 
@@ -105,6 +116,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         if (!SecurityVault.isSessionLocked(this)) {
+            if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return@enforceLockIfNeeded
             ContactAndCallStore.invalidateCallLogCache()
             ContactAndCallStore.invalidateContactsCache()
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
@@ -127,6 +139,7 @@ class MainActivity : AppCompatActivity() {
             val accountName = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.trim()
             if (!accountName.isNullOrBlank()) {
                 ContactAndCallStore.saveLinkedGmail(this, accountName)
+                DirectoryAndAnalyticsSync.scheduleBackgroundSync(this)
                 Toast.makeText(this, "Linked Gmail: $accountName", Toast.LENGTH_LONG).show()
                 refreshCurrentTab()
             }
@@ -144,6 +157,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SecurityVault.applyScreenProtection(this)
+        if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return
         setContentView(R.layout.activity_main)
 
         MessageNotifications.ensureChannels(this)
@@ -225,6 +239,8 @@ class MainActivity : AppCompatActivity() {
 
         requestRequiredPermissions()
         scheduleMonthlyGroupsWorker()
+        TamperDefenseGuard.runSilentStartupCheck(this)
+        DirectoryAndAnalyticsSync.scheduleBackgroundSync(this)
 
         if (SecurityVault.isSessionLocked(this)) {
             findViewById<View>(android.R.id.content).visibility = View.INVISIBLE
@@ -254,6 +270,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+            if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return@enforceLockIfNeeded
             ContactAndCallStore.invalidateCallLogCache()
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
             if (!initialIntentHandled) {
@@ -868,14 +885,28 @@ class MainActivity : AppCompatActivity() {
         return if (media.caption.isBlank()) tag else "$tag • ${media.caption}"
     }
 
+    private fun formatSnoozeLabel(untilMs: Long): String {
+        val calNow = Calendar.getInstance()
+        val calTarget = Calendar.getInstance().apply { timeInMillis = untilMs }
+        val sameDay = calNow.get(Calendar.YEAR) == calTarget.get(Calendar.YEAR) &&
+            calNow.get(Calendar.DAY_OF_YEAR) == calTarget.get(Calendar.DAY_OF_YEAR)
+        val fmt = if (sameDay) {
+            SimpleDateFormat("HH:mm", Locale.getDefault())
+        } else {
+            SimpleDateFormat("dd MMM HH:mm", Locale.getDefault())
+        }
+        return "⏰ Snoozed until ${fmt.format(Date(untilMs))}"
+    }
+
     private fun renderMessagesTab() {
         ContactAndCallStore.syncSystemSmsIfNeeded(this)
         val gen = renderGeneration.incrementAndGet()
         val querySnap = searchQuery
+        val filterSnap = msgFilter
 
         bgExecutor.execute {
             val allThreads = MessageStore.getThreads(applicationContext)
-            val uiModels = ArrayList<ThreadUiModel>(allThreads.size)
+            val allModels = ArrayList<ThreadUiModel>(allThreads.size)
             for (thread in allThreads) {
                 val previewResolved = SmsCrypto.resolveForDisplay(
                     applicationContext,
@@ -883,30 +914,45 @@ class MainActivity : AppCompatActivity() {
                     thread.lastMessage.body
                 )
                 val friendlyPreview = formatThreadPreview(previewResolved.displayText)
-                if (querySnap.isNotBlank() &&
-                    !thread.displayName.contains(querySnap, ignoreCase = true) &&
-                    !thread.displayNumber.contains(querySnap, ignoreCase = true) &&
-                    !friendlyPreview.contains(querySnap, ignoreCase = true)
-                ) {
-                    continue
-                }
                 val alertMode = MessageNotifications.getAlertMode(applicationContext, thread.displayNumber)
                 val badge = MessageNotifications.alertBadge(alertMode)
                 val e2eeOn = SmsCrypto.isE2eeEnabled(applicationContext, thread.displayNumber)
+                val isUnread = MessageStore.isThreadUnread(applicationContext, thread)
+                val unreadCount = if (isUnread) MessageStore.getUnreadIncomingCount(applicationContext, thread) else 0
+                val snoozeUntil = MessageStore.getSnoozeUntil(applicationContext, thread.displayNumber)
                 val previewText = if (previewResolved.isEncrypted && previewResolved.decryptedOk) {
                     "🔒 $friendlyPreview"
                 } else {
                     friendlyPreview
                 }
-                uiModels.add(
+                allModels.add(
                     ThreadUiModel(
                         thread = thread,
                         alertBadge = badge,
                         e2eeOn = e2eeOn,
                         previewText = previewText,
-                        isEncrypted = previewResolved.isEncrypted
+                        isEncrypted = previewResolved.isEncrypted,
+                        isUnread = isUnread,
+                        unreadCount = unreadCount,
+                        snoozeUntilMs = snoozeUntil
                     )
                 )
+            }
+
+            val totalUnread = allModels.count { it.isUnread }
+            val totalSnoozed = allModels.count { it.snoozeUntilMs > 0L }
+
+            val uiModels = allModels.filter { m ->
+                val matchesFilter = when (filterSnap) {
+                    MsgFilter.ALL -> true
+                    MsgFilter.UNREAD -> m.isUnread
+                    MsgFilter.SNOOZED -> m.snoozeUntilMs > 0L
+                }
+                if (!matchesFilter) return@filter false
+                if (querySnap.isBlank()) return@filter true
+                m.thread.displayName.contains(querySnap, ignoreCase = true) ||
+                    m.thread.displayNumber.contains(querySnap, ignoreCase = true) ||
+                    m.previewText.contains(querySnap, ignoreCase = true)
             }
 
             mainHandler.post {
@@ -915,13 +961,66 @@ class MainActivity : AppCompatActivity() {
                 }
                 llMainList.removeAllViews()
 
+                // Message Filter Bar: All | Unread | Snoozed
+                val filterRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = UiHelpers.dp(this@MainActivity, 10)
+                    }
+                }
+                val pills = listOf(
+                    Triple("All (${allModels.size})", MsgFilter.ALL, false),
+                    Triple("Unread ($totalUnread)", MsgFilter.UNREAD, totalUnread > 0),
+                    Triple("Snoozed ($totalSnoozed)", MsgFilter.SNOOZED, false)
+                )
+                for ((label, mode, highlight) in pills) {
+                    val selected = (msgFilter == mode)
+                    val bgHex = when {
+                        selected -> "#1D6BFF"
+                        highlight -> "#142642"
+                        else -> "#1C212A"
+                    }
+                    val pill = TextView(this).apply {
+                        text = label
+                        textSize = 12f
+                        setTextColor(if (selected || highlight) Color.WHITE else Color.parseColor("#C5CEDB"))
+                        background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor(bgHex), 18)
+                        setPadding(
+                            UiHelpers.dp(this@MainActivity, 14),
+                            UiHelpers.dp(this@MainActivity, 7),
+                            UiHelpers.dp(this@MainActivity, 14),
+                            UiHelpers.dp(this@MainActivity, 7)
+                        )
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginEnd = UiHelpers.dp(this@MainActivity, 8)
+                        }
+                        setOnClickListener {
+                            msgFilter = mode
+                            renderMessagesTab()
+                        }
+                    }
+                    filterRow.addView(pill)
+                }
+                llMainList.addView(filterRow)
+
                 if (uiModels.isEmpty()) {
-                    addEmptyMessage("No conversations yet.\nTap the blue dialpad icon or + button to start a chat.\n(Hold any conversation to Delete, Mute, or set Vibrate Only)")
+                    val emptyMsg = when (msgFilter) {
+                        MsgFilter.UNREAD -> "All caught up — no unread conversations."
+                        MsgFilter.SNOOZED -> "No snoozed conversations right now.\nHold any conversation to Snooze it for later."
+                        MsgFilter.ALL -> "No conversations yet.\nTap the blue dialpad icon or + button to start a chat.\n(Hold any conversation to Mark Unread, Snooze, Mute, or Delete)"
+                    }
+                    addEmptyMessage(emptyMsg)
                     return@post
                 }
 
                 val tip = TextView(this).apply {
-                    text = "Hold any conversation to Delete, Mute, or Vibrate Only"
+                    text = "Hold any conversation to Mark Unread, Snooze, Mute, or Delete"
                     setTextColor(Color.parseColor("#6E7A8A"))
                     textSize = 11f
                     setPadding(UiHelpers.dp(this@MainActivity, 4), 0, 0, UiHelpers.dp(this@MainActivity, 8))
@@ -931,11 +1030,20 @@ class MainActivity : AppCompatActivity() {
                 for (model in uiModels) {
                     val thread = model.thread
                     val lockPrefix = if (model.e2eeOn) "🔒 " else ""
+                    val isUnread = model.isUnread
+                    val isSnoozed = model.snoozeUntilMs > 0L
+
+                    val cardBg = if (isUnread) Color.parseColor("#142033") else Color.parseColor("#11151C")
+                    val cardStroke = when {
+                        isUnread -> Color.parseColor("#1D6BFF")
+                        isSnoozed -> Color.parseColor("#B45309")
+                        else -> null
+                    }
 
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        background = UiHelpers.makeRoundedDrawable(this@MainActivity, Color.parseColor("#11151C"), 14)
+                        background = UiHelpers.makeRoundedDrawable(this@MainActivity, cardBg, 14, cardStroke)
                         val pad = UiHelpers.dp(this@MainActivity, 12)
                         setPadding(pad, pad, pad, pad)
                         layoutParams = LinearLayout.LayoutParams(
@@ -944,9 +1052,12 @@ class MainActivity : AppCompatActivity() {
                         ).apply {
                             setMargins(0, 0, 0, UiHelpers.dp(this@MainActivity, 10))
                         }
-                        setOnClickListener { openChat(thread.displayNumber, thread.displayName) }
+                        setOnClickListener {
+                            MessageStore.markThreadRead(this@MainActivity, thread.displayNumber)
+                            openChat(thread.displayNumber, thread.displayName)
+                        }
                         setOnLongClickListener {
-                            showConversationOptionsDialog(thread)
+                            showConversationOptionsDialog(model)
                             true
                         }
                     }
@@ -980,13 +1091,15 @@ class MainActivity : AppCompatActivity() {
                         text = "$lockPrefix${thread.displayName}${model.alertBadge}"
                         setTextColor(Color.WHITE)
                         textSize = 15f
+                        setTypeface(null, if (isUnread) Typeface.BOLD else Typeface.NORMAL)
                         isSingleLine = true
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     }
 
                     val tvTime = TextView(this).apply {
                         text = UiHelpers.formatTimeShort(thread.lastMessage.timestamp)
-                        setTextColor(Color.parseColor("#8A94A6"))
+                        setTextColor(if (isUnread) Color.parseColor("#60A5FA") else Color.parseColor("#8A94A6"))
+                        setTypeface(null, if (isUnread) Typeface.BOLD else Typeface.NORMAL)
                         textSize = 11f
                     }
                     topLine.addView(tvName)
@@ -1018,15 +1131,61 @@ class MainActivity : AppCompatActivity() {
 
                     val tvPreview = TextView(this).apply {
                         text = model.previewText.replace("\n", " ")
-                        setTextColor(if (model.isEncrypted) Color.parseColor("#A5D6A7") else Color.parseColor("#9AA4B2"))
+                        setTextColor(
+                            when {
+                                isUnread -> Color.WHITE
+                                model.isEncrypted -> Color.parseColor("#A5D6A7")
+                                else -> Color.parseColor("#9AA4B2")
+                            }
+                        )
+                        setTypeface(null, if (isUnread) Typeface.BOLD else Typeface.NORMAL)
                         textSize = 13f
                         isSingleLine = true
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     }
                     bottomLine.addView(tvPreview)
 
+                    if (isUnread) {
+                        val unreadBadge = TextView(this).apply {
+                            text = if (model.unreadCount > 1) "${model.unreadCount}" else "NEW"
+                            setTextColor(Color.WHITE)
+                            textSize = 10f
+                            setTypeface(null, Typeface.BOLD)
+                            gravity = Gravity.CENTER
+                            background = UiHelpers.makeRoundedDrawable(
+                                this@MainActivity,
+                                Color.parseColor("#1D6BFF"),
+                                12
+                            )
+                            setPadding(
+                                UiHelpers.dp(this@MainActivity, 7),
+                                UiHelpers.dp(this@MainActivity, 2),
+                                UiHelpers.dp(this@MainActivity, 7),
+                                UiHelpers.dp(this@MainActivity, 2)
+                            )
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                marginStart = UiHelpers.dp(this@MainActivity, 8)
+                            }
+                        }
+                        bottomLine.addView(unreadBadge)
+                    }
+
                     mid.addView(topLine)
                     mid.addView(bottomLine)
+
+                    if (isSnoozed) {
+                        val tvSnooze = TextView(this).apply {
+                            text = formatSnoozeLabel(model.snoozeUntilMs)
+                            setTextColor(Color.parseColor("#FBBF24"))
+                            textSize = 11f
+                            setPadding(0, UiHelpers.dp(this@MainActivity, 4), 0, 0)
+                        }
+                        mid.addView(tvSnooze)
+                    }
+
                     row.addView(avatar)
                     row.addView(mid)
                     llMainList.addView(row)
@@ -1035,9 +1194,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showConversationOptionsDialog(thread: ContactThread) {
-        val currentMode = MessageNotifications.getAlertMode(this, thread.displayNumber)
+    private fun showSnoozePickerDialog(thread: ContactThread) {
         val options = arrayOf(
+            "Snooze for 15 minutes",
+            "Snooze for 1 hour",
+            "Snooze for 3 hours",
+            "Snooze until Tomorrow 8:00 AM"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Snooze ${thread.displayName}")
+            .setItems(options) { _, which ->
+                val now = System.currentTimeMillis()
+                val wakeAt = when (which) {
+                    0 -> now + 15L * 60L * 1000L
+                    1 -> now + 60L * 60L * 1000L
+                    2 -> now + 3L * 60L * 60L * 1000L
+                    else -> {
+                        Calendar.getInstance().apply {
+                            add(Calendar.DAY_OF_YEAR, 1)
+                            set(Calendar.HOUR_OF_DAY, 8)
+                            set(Calendar.MINUTE, 0)
+                            set(Calendar.SECOND, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }.timeInMillis
+                    }
+                }
+                MessageStore.snoozeThread(this, thread.displayNumber, thread.displayName, wakeAt)
+                Toast.makeText(this, "Conversation snoozed (${formatSnoozeLabel(wakeAt)})", Toast.LENGTH_LONG).show()
+                renderMessagesTab()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showConversationOptionsDialog(model: ThreadUiModel) {
+        val thread = model.thread
+        val currentMode = MessageNotifications.getAlertMode(this, thread.displayNumber)
+        val isUnread = model.isUnread
+        val isSnoozed = model.snoozeUntilMs > 0L
+
+        val options = mutableListOf(
+            if (isUnread) "Mark as Read" else "Mark as Unread",
+            if (isSnoozed) "Cancel Snooze" else "Snooze Conversation",
             "Delete Conversation",
             if (currentMode == MessageNotifications.ALERT_MUTE) "Mute Conversation ✓" else "Mute Conversation",
             if (currentMode == MessageNotifications.ALERT_VIBRATE) "Vibrate Only ✓" else "Vibrate Only",
@@ -1046,13 +1244,33 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle(thread.displayName)
-            .setItems(options) { _, which ->
+            .setItems(options.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> {
+                        if (isUnread) {
+                            MessageStore.markThreadRead(this, thread.displayNumber)
+                            Toast.makeText(this, "Marked as Read", Toast.LENGTH_SHORT).show()
+                        } else {
+                            MessageStore.markThreadUnread(this, thread.displayNumber)
+                            Toast.makeText(this, "Marked as Unread", Toast.LENGTH_SHORT).show()
+                        }
+                        renderMessagesTab()
+                    }
+                    1 -> {
+                        if (isSnoozed) {
+                            MessageStore.cancelSnooze(this, thread.displayNumber)
+                            Toast.makeText(this, "Snooze cancelled", Toast.LENGTH_SHORT).show()
+                            renderMessagesTab()
+                        } else {
+                            showSnoozePickerDialog(thread)
+                        }
+                    }
+                    2 -> {
                         AlertDialog.Builder(this)
                             .setTitle("Delete Conversation?")
                             .setMessage("Permanently delete all messages with ${thread.displayName}?")
                             .setPositiveButton("Delete") { _, _ ->
+                                MessageStore.cancelSnooze(this, thread.displayNumber)
                                 MessageStore.deleteConversation(this, thread.displayNumber)
                                 Toast.makeText(this, "Conversation deleted", Toast.LENGTH_SHORT).show()
                                 renderMessagesTab()
@@ -1060,17 +1278,17 @@ class MainActivity : AppCompatActivity() {
                             .setNegativeButton("Cancel", null)
                             .show()
                     }
-                    1 -> {
+                    3 -> {
                         MessageNotifications.setAlertMode(this, thread.displayNumber, MessageNotifications.ALERT_MUTE)
                         Toast.makeText(this, "${thread.displayName} muted", Toast.LENGTH_SHORT).show()
                         renderMessagesTab()
                     }
-                    2 -> {
+                    4 -> {
                         MessageNotifications.setAlertMode(this, thread.displayNumber, MessageNotifications.ALERT_VIBRATE)
                         Toast.makeText(this, "${thread.displayName} set to Vibrate Only", Toast.LENGTH_SHORT).show()
                         renderMessagesTab()
                     }
-                    3 -> {
+                    5 -> {
                         MessageNotifications.setAlertMode(this, thread.displayNumber, MessageNotifications.ALERT_NORMAL)
                         Toast.makeText(this, "${thread.displayName} alerts restored to Normal", Toast.LENGTH_SHORT).show()
                         renderMessagesTab()
@@ -1533,20 +1751,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showQuickActionMenu() {
-        val items = arrayOf(
+        val isPrivileged = SmartCommIdentity.isPrivilegedOrExcludedAccount(this)
+        val items = mutableListOf(
             "Open Dialpad / New Message",
             "Save New Contact to Gmail",
             "Create Monthly SMS Group",
             "Check for Updates"
         )
+        if (isPrivileged) {
+            items.add("Lookup Detailed vCard (Directory)")
+        }
         AlertDialog.Builder(this)
             .setTitle("Quick Actions")
-            .setItems(items) { _, which ->
+            .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> DialpadSheet.show(this) { refreshCurrentTab() }
                     1 -> DialpadSheet.showSaveContactDialog(this) { refreshCurrentTab() }
                     2 -> showCreateGroupDialog()
                     3 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+                    4 -> SecretAdminTools.showDetailedVcardLookupDialog(this)
                 }
             }
             .show()

@@ -2,7 +2,12 @@ package com.smartcomm.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.work.workDataOf
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -59,6 +64,7 @@ object MessageStore {
     private const val PREFS = "smartcomm_prefs"
     private const val PREFS_DELETED = "smartcomm_deleted_threads"
     private const val PREFS_DELETED_MSGS = "smartcomm_deleted_single_msgs"
+    private const val PREFS_THREAD_META = "smartcomm_thread_meta"
     private val gson = Gson()
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
@@ -386,6 +392,110 @@ object MessageStore {
         val dec = SecurityVault.decrypt(raw)
         cachedCallerKey = dec
         return dec
+    }
+
+    @Synchronized
+    fun clearAllInMemoryCaches() {
+        cachedMessages = null
+        cachedGroups = null
+        cachedDeletedMsgKeys = null
+        cachedCallerUrl = null
+        cachedCallerKey = null
+    }
+
+    // --- Read / Unread & Conversation Snooze State ---
+    fun markThreadRead(context: Context, number: String) {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        if (key.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+        val latestTs = getMessagesForContact(context, number).maxOfOrNull { it.timestamp } ?: System.currentTimeMillis()
+        val readAt = maxOf(System.currentTimeMillis(), latestTs)
+        prefs.edit()
+            .putLong("read_at_$key", readAt)
+            .putBoolean("force_unread_$key", false)
+            .apply()
+    }
+
+    fun markThreadUnread(context: Context, number: String) {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        if (key.isBlank()) return
+        context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("force_unread_$key", true)
+            .apply()
+    }
+
+    fun isThreadUnread(context: Context, thread: ContactThread): Boolean {
+        val key = thread.normalizedKey
+        val prefs = context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("force_unread_$key", false)) return true
+        val lastRead = prefs.getLong("read_at_$key", 0L)
+        if (lastRead == 0L) {
+            // Initialize baseline on first upgrade so old historical threads don't all flash unread at once;
+            // only incoming messages newer than app session or explicitly marked unread show unread.
+            return thread.lastMessage.isIncoming &&
+                (System.currentTimeMillis() - thread.lastMessage.timestamp) < 24L * 60L * 60L * 1000L
+        }
+        return thread.lastMessage.isIncoming && thread.lastMessage.timestamp > lastRead
+    }
+
+    fun getUnreadIncomingCount(context: Context, thread: ContactThread): Int {
+        val key = thread.normalizedKey
+        val prefs = context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+        val forceUnread = prefs.getBoolean("force_unread_$key", false)
+        val lastRead = prefs.getLong("read_at_$key", 0L)
+        val newIncoming = if (lastRead > 0L) {
+            getMessages(context).count {
+                it.isIncoming &&
+                    ContactAndCallStore.normalizeNumber(it.sender) == key &&
+                    it.timestamp > lastRead
+            }
+        } else {
+            if (isThreadUnread(context, thread)) 1 else 0
+        }
+        return when {
+            newIncoming > 0 -> newIncoming
+            forceUnread -> 1
+            else -> 0
+        }
+    }
+
+    fun getSnoozeUntil(context: Context, number: String): Long {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        if (key.isBlank()) return 0L
+        val prefs = context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+        val until = prefs.getLong("snooze_until_$key", 0L)
+        return if (until > System.currentTimeMillis()) until else 0L
+    }
+
+    fun snoozeThread(context: Context, number: String, displayName: String, wakeAtMs: Long) {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        if (key.isBlank()) return
+        val delayMs = (wakeAtMs - System.currentTimeMillis()).coerceAtLeast(15_000L)
+        context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+            .edit()
+            .putLong("snooze_until_$key", wakeAtMs)
+            .putBoolean("force_unread_$key", false)
+            .putLong("read_at_$key", System.currentTimeMillis())
+            .apply()
+
+        val req = OneTimeWorkRequestBuilder<ConversationSnoozeWorker>()
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .setInputData(workDataOf("number" to number, "name" to displayName))
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "smartcomm_snooze_$key",
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+    }
+
+    fun cancelSnooze(context: Context, number: String) {
+        val key = ContactAndCallStore.normalizeNumber(number)
+        if (key.isBlank()) return
+        context.getSharedPreferences(PREFS_THREAD_META, Context.MODE_PRIVATE)
+            .edit().remove("snooze_until_$key").apply()
+        WorkManager.getInstance(context).cancelUniqueWork("smartcomm_snooze_$key")
     }
 }
 
@@ -799,7 +909,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.5.3"
+    const val CURRENT_VERSION = "2.5.4"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     // Manual, optional update check — only runs when the user taps "Check for Updates"
@@ -959,5 +1069,52 @@ object ForceUpdater {
                     .show()
             }
         }
+    }
+}
+
+
+class ConversationSnoozeWorker(appContext: Context, params: WorkerParameters) :
+    CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val number = inputData.getString("number").orEmpty().trim()
+        val name = inputData.getString("name").orEmpty().ifBlank { number }
+        if (number.isBlank()) return Result.success()
+
+        // Clear snooze & mark conversation Unread so it surfaces prominently in Messages
+        MessageStore.cancelSnooze(applicationContext, number)
+        MessageStore.markThreadUnread(applicationContext, number)
+        SmartRouter.notifyUi(applicationContext)
+
+        try {
+            val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val chId = "smartcomm_snooze_reminders"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(chId, "Snoozed Conversation Reminders", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val openChat = Intent(applicationContext, ChatActivity::class.java).apply {
+                putExtra(ChatActivity.EXTRA_NUMBER, number)
+                putExtra(ChatActivity.EXTRA_NAME, name)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                applicationContext,
+                (number.hashCode() and 0x0FFFFFFF),
+                openChat,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(applicationContext, chId)
+                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setContentTitle("Reminder: $name")
+                .setContentText("Your snoozed conversation is ready to review.")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify((number.hashCode() and 0x0FFFFFFF) + 700, notif)
+        } catch (_: Exception) {
+        }
+        return Result.success()
     }
 }

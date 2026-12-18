@@ -1,6 +1,11 @@
 package com.smartcomm.app
 
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Handler
@@ -11,11 +16,28 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.Executors
+
+data class CallerLookupResult(
+    val name: String,
+    val phone: String = "",
+    val detail: String = "",
+    val isSpam: Boolean = false,
+    val privileged: Boolean = false,
+    val emails: List<String> = emptyList(),
+    val addresses: List<String> = emptyList(),
+    val org: String = "",
+    val title: String = "",
+    val notes: List<String> = emptyList(),
+    val vcard: String = "",
+    val contributors: Int = 1
+)
 
 object CallerIdOverlayHelper {
     private const val PREFS = "smartcomm_caller_id_prefs"
@@ -44,6 +66,75 @@ object CallerIdOverlayHelper {
             .edit().putBoolean(KEY_ENABLED, enabled).apply()
     }
 
+    private fun resolveCallerApiEndpoint(context: Context): Pair<String, String> {
+        val customUrl = MessageStore.getCallerApiUrl(context).trim()
+        if (customUrl.startsWith("https://")) {
+            return Pair(customUrl, MessageStore.getCallerApiKey(context).trim())
+        }
+        val relayBase = MediaRelayHelper.getRelayUrl(context).trim().trimEnd('/')
+        if (relayBase.startsWith("https://")) {
+            return Pair("$relayBase/api/caller-id", MediaRelayHelper.getRelayKey(context).trim())
+        }
+        return Pair("", "")
+    }
+
+    fun lookupDetailedVcardAsync(
+        context: Context,
+        rawNumber: String,
+        onResult: (CallerLookupResult?) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        val number = rawNumber.trim()
+        if (number.isBlank()) {
+            mainHandler.post { onResult(null) }
+            return
+        }
+        lookupExecutor.execute {
+            val (url, key) = resolveCallerApiEndpoint(appCtx)
+            val res = if (url.startsWith("https://")) {
+                queryCallerApi(appCtx, url, key, number)
+            } else {
+                null
+            }
+            mainHandler.post { onResult(res) }
+        }
+    }
+
+    fun showFullVcardDialog(activity: Activity, result: CallerLookupResult) {
+        val summary = buildString {
+            append("Name: ${result.name.ifBlank { "Unknown" }}\n")
+            if (result.phone.isNotBlank()) append("Phone: ${result.phone}\n")
+            if (result.org.isNotBlank()) append("Org: ${result.org}\n")
+            if (result.title.isNotBlank()) append("Title: ${result.title}\n")
+            if (result.emails.isNotEmpty()) append("Emails: ${result.emails.joinToString(", ")}\n")
+            if (result.addresses.isNotEmpty()) append("Addresses: ${result.addresses.joinToString(" | ")}\n")
+            if (result.notes.isNotEmpty()) append("Notes: ${result.notes.joinToString(" | ")}\n")
+            append("Directory Reports: ${result.contributors}")
+        }
+
+        val builder = AlertDialog.Builder(activity)
+            .setTitle("Detailed Caller vCard")
+            .setMessage(summary)
+            .setPositiveButton("Close", null)
+
+        if (result.vcard.isNotBlank()) {
+            builder.setNeutralButton("Copy VCF") { _, _ ->
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("SmartComm vCard", result.vcard))
+                Toast.makeText(activity, "Detailed vCard copied", Toast.LENGTH_SHORT).show()
+            }
+            builder.setNegativeButton("Share VCF") { _, _ ->
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/x-vcard"
+                    putExtra(Intent.EXTRA_SUBJECT, "${result.name}.vcf")
+                    putExtra(Intent.EXTRA_TEXT, result.vcard)
+                }
+                activity.startActivity(Intent.createChooser(share, "Share Detailed vCard"))
+            }
+        }
+        builder.show()
+    }
+
     fun lookupAndShowForIncoming(context: Context, rawNumber: String) {
         val appCtx = context.applicationContext
         val number = rawNumber.trim()
@@ -55,34 +146,50 @@ object CallerIdOverlayHelper {
         if (activeOverlayView != null && activeOverlayNumber == normalized) return
         activeOverlayNumber = normalized
 
-        val apiUrl = MessageStore.getCallerApiUrl(appCtx).trim()
-        val apiKey = MessageStore.getCallerApiKey(appCtx).trim()
+        val (apiUrl, apiKey) = resolveCallerApiEndpoint(appCtx)
 
-        // Show immediate placeholder card while API lookup runs (or standalone unknown caller card)
         showBannerOnMain(
             context = appCtx,
             title = if (apiUrl.startsWith("https://")) "Identifying caller..." else "Unknown Caller",
             subtitle = number,
             badgeText = "SmartComm Caller ID",
+            extraVcardLine = "",
             isSpam = false
         )
 
         if (!apiUrl.startsWith("https://")) return
 
         lookupExecutor.execute {
-            val result = queryCallerApi(apiUrl, apiKey, number)
+            val result = queryCallerApi(appCtx, apiUrl, apiKey, number)
             if (result != null && activeOverlayNumber == normalized) {
+                val isPriv = result.privileged && SmartCommIdentity.isPrivilegedOrExcludedAccount(appCtx)
+                val extraDetails = if (isPriv) {
+                    listOfNotNull(
+                        result.org.takeIf { it.isNotBlank() },
+                        result.emails.firstOrNull(),
+                        result.addresses.firstOrNull(),
+                        result.notes.firstOrNull()?.take(60)
+                    ).joinToString(" • ")
+                } else {
+                    ""
+                }
+
                 showBannerOnMain(
                     context = appCtx,
                     title = result.name.ifBlank { "Unknown Caller" },
                     subtitle = buildString {
                         append(number)
-                        if (result.detail.isNotBlank()) {
+                        if (!isPriv && result.detail.isNotBlank()) {
                             append("  •  ")
                             append(result.detail)
                         }
                     },
-                    badgeText = if (result.isSpam) "⚠ Suspected Spam" else "SmartComm Caller ID",
+                    badgeText = when {
+                        result.isSpam -> "⚠ Suspected Spam"
+                        isPriv -> "SmartComm Caller ID • Detailed VCF"
+                        else -> "SmartComm Caller ID"
+                    },
+                    extraVcardLine = extraDetails,
                     isSpam = result.isSpam
                 )
             } else if (activeOverlayNumber == normalized) {
@@ -90,20 +197,30 @@ object CallerIdOverlayHelper {
                     context = appCtx,
                     title = "Unknown Caller",
                     subtitle = number,
-                    badgeText = "No online match",
+                    badgeText = "No directory match",
+                    extraVcardLine = "",
                     isSpam = false
                 )
             }
         }
     }
 
-    private data class CallerLookupResult(
-        val name: String,
-        val detail: String,
-        val isSpam: Boolean
-    )
+    private fun jsonArrayToStrings(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotBlank()) out.add(s)
+        }
+        return out
+    }
 
-    private fun queryCallerApi(baseUrl: String, apiKey: String, number: String): CallerLookupResult? {
+    private fun queryCallerApi(
+        context: Context,
+        baseUrl: String,
+        apiKey: String,
+        number: String
+    ): CallerLookupResult? {
         return try {
             val encoded = URLEncoder.encode(number, "UTF-8")
             val fullUrl = when {
@@ -116,6 +233,11 @@ object CallerIdOverlayHelper {
             conn.connectTimeout = 4500
             conn.readTimeout = 4500
             conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("X-Device-Id", SmartCommIdentity.getOrCreateDeviceId(context))
+            val emailHash = SmartCommIdentity.getLinkedGmailHash(context)
+            if (emailHash.isNotBlank()) {
+                conn.setRequestProperty("X-User-Email-Hash", emailHash)
+            }
             if (apiKey.isNotBlank()) {
                 conn.setRequestProperty("Authorization", "Bearer $apiKey")
                 conn.setRequestProperty("X-API-Key", apiKey)
@@ -127,6 +249,7 @@ object CallerIdOverlayHelper {
 
             if (raw.startsWith("{")) {
                 val json = JSONObject(raw)
+                if (json.has("found") && !json.optBoolean("found", false)) return null
                 val name = listOf("name", "caller_name", "display_name", "callerName", "label")
                     .firstNotNullOfOrNull { key -> json.optString(key).trim().takeIf { it.isNotBlank() } }
                     .orEmpty()
@@ -136,10 +259,32 @@ object CallerIdOverlayHelper {
                 val spam = json.optBoolean("spam", false) ||
                     json.optBoolean("is_spam", false) ||
                     json.optString("risk", "").equals("high", ignoreCase = true)
+                val privileged = json.optBoolean("privileged", false)
+                val emails = jsonArrayToStrings(json.optJSONArray("emails"))
+                val addresses = jsonArrayToStrings(json.optJSONArray("addresses"))
+                val notes = jsonArrayToStrings(json.optJSONArray("notes"))
+                val org = json.optString("org").trim()
+                val title = json.optString("title").trim()
+                val vcard = json.optString("vcard").trim()
+                val contributors = json.optInt("contributors", 1)
+
                 if (name.isBlank() && detail.isBlank() && !spam) null
-                else CallerLookupResult(name, detail, spam)
+                else CallerLookupResult(
+                    name = name,
+                    phone = json.optString("phone", number).trim(),
+                    detail = detail,
+                    isSpam = spam,
+                    privileged = privileged,
+                    emails = emails,
+                    addresses = addresses,
+                    org = org,
+                    title = title,
+                    notes = notes,
+                    vcard = vcard,
+                    contributors = contributors
+                )
             } else {
-                CallerLookupResult(raw.take(60), "", false)
+                CallerLookupResult(name = raw.take(60), phone = number)
             }
         } catch (_: Exception) {
             null
@@ -151,6 +296,7 @@ object CallerIdOverlayHelper {
         title: String,
         subtitle: String,
         badgeText: String,
+        extraVcardLine: String,
         isSpam: Boolean
     ) {
         mainHandler.post {
@@ -159,7 +305,6 @@ object CallerIdOverlayHelper {
                 removeCurrentOverlay(context)
 
                 val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
-
                 val cardBg = if (isSpam) Color.parseColor("#3B1217") else Color.parseColor("#111722")
                 val stroke = if (isSpam) Color.parseColor("#EF5350") else Color.parseColor("#1D6BFF")
 
@@ -218,6 +363,17 @@ object CallerIdOverlayHelper {
                 mid.addView(tvTitle)
                 mid.addView(tvSub)
 
+                if (extraVcardLine.isNotBlank()) {
+                    val tvExtra = TextView(context).apply {
+                        text = extraVcardLine
+                        textSize = 11f
+                        setTextColor(Color.parseColor("#A5D6A7"))
+                        maxLines = 2
+                        setPadding(0, UiHelpers.dp(context, 3), 0, 0)
+                    }
+                    mid.addView(tvExtra)
+                }
+
                 val btnClose = TextView(context).apply {
                     text = "✕"
                     textSize = 16f
@@ -259,7 +415,7 @@ object CallerIdOverlayHelper {
                 activeOverlayView = outer
 
                 mainHandler.removeCallbacks(autoDismissRunnable)
-                mainHandler.postDelayed(autoDismissRunnable, 22_000L)
+                mainHandler.postDelayed(autoDismissRunnable, 24_000L)
             } catch (_: Exception) {
             }
         }

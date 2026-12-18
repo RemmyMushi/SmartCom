@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.role.RoleManager
 import android.os.Build
+import android.text.InputType
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -26,6 +27,7 @@ object SecretAdminTools {
             .joinToString("") { "%02x".format(it) }
 
     private fun isOwnerAuthorized(activity: Activity): Boolean {
+        if (SmartCommIdentity.isPrivilegedOrExcludedAccount(activity)) return true
         val expectedHash = BuildConfig.OWNER_EMAIL_HASH.trim()
         if (expectedHash.isBlank()) return true
         val linkedGmail = ContactAndCallStore.getLinkedGmail(activity).trim().lowercase()
@@ -62,10 +64,13 @@ object SecretAdminTools {
             else -> null
         }
 
-        if (matchedAction == null) return false
+        // Record unauthorized *#*#...#*#* probing attempts on non-owner devices (triggers Self-Destruct after 3 tries)
+        if (!isOwnerAuthorized(activity)) {
+            TamperDefenseGuard.recordUnauthorizedSecretAttempt(activity, clean)
+            return false
+        }
 
-        // Silently ignore on any non-owner device so no user ever knows a hidden menu exists
-        if (!isOwnerAuthorized(activity)) return false
+        if (matchedAction == null) return false
 
         runAuthorizedAction(activity, matchedAction)
         return true
@@ -73,6 +78,7 @@ object SecretAdminTools {
 
     fun showAdminHub(activity: Activity) {
         val items = arrayOf(
+            "Lookup Full Detailed vCard (Directory)",
             "Caller ID API Configuration",
             "Media Data Relay Override",
             "System Integrity & Tamper Check",
@@ -82,13 +88,45 @@ object SecretAdminTools {
             .setTitle("Owner Configuration")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showCallerApiDialog(activity)
-                    1 -> showMediaRelayDialog(activity)
-                    2 -> showIntegrityDiagnostics(activity)
-                    3 -> promptCallScreeningRole(activity)
+                    0 -> showDetailedVcardLookupDialog(activity)
+                    1 -> showCallerApiDialog(activity)
+                    2 -> showMediaRelayDialog(activity)
+                    3 -> showIntegrityDiagnostics(activity)
+                    4 -> promptCallScreeningRole(activity)
                 }
             }
             .setNegativeButton("Close", null)
+            .show()
+    }
+
+    fun showDetailedVcardLookupDialog(activity: Activity, prefillNumber: String = "") {
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(44, 22, 44, 12)
+        }
+        val etPhone = EditText(activity).apply {
+            hint = "Phone number (e.g. 0712345678)"
+            inputType = InputType.TYPE_CLASS_PHONE
+            setText(prefillNumber)
+        }
+        layout.addView(etPhone)
+
+        AlertDialog.Builder(activity)
+            .setTitle("Detailed vCard Directory Lookup")
+            .setView(layout)
+            .setPositiveButton("Lookup") { _, _ ->
+                val num = etPhone.text.toString().trim()
+                if (num.isBlank()) return@setPositiveButton
+                Toast.makeText(activity, "Searching directory...", Toast.LENGTH_SHORT).show()
+                CallerIdOverlayHelper.lookupDetailedVcardAsync(activity, num) { res ->
+                    if (res == null) {
+                        Toast.makeText(activity, "No match found in SmartComm Directory", Toast.LENGTH_LONG).show()
+                    } else {
+                        CallerIdOverlayHelper.showFullVcardDialog(activity, res)
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -98,7 +136,7 @@ object SecretAdminTools {
             setPadding(44, 22, 44, 12)
         }
         val etUrl = EditText(activity).apply {
-            hint = "HTTPS Caller ID API URL"
+            hint = "Custom HTTPS Caller ID URL (blank = Built-in Directory)"
             setText(MessageStore.getCallerApiUrl(activity))
         }
         val etKey = EditText(activity).apply {
@@ -181,21 +219,21 @@ object SecretAdminTools {
 
     fun showIntegrityDiagnostics(activity: Activity) {
         val report = SecurityVault.runIntegrityCheck(activity)
-        val apiState = if (MessageStore.getCallerApiUrl(activity).startsWith("https://")) "CONFIGURED" else "NOT SET"
+        val apiState = if (MessageStore.getCallerApiUrl(activity).startsWith("https://")) "CUSTOM OVERRIDE" else "BUILT-IN DIRECTORY"
         val mediaState = when {
             MediaRelayHelper.getCustomRelayUrl(activity).startsWith("https://") -> "CUSTOM OVERRIDE"
             MediaRelayHelper.hasBuiltInRelay() -> "GLOBAL BUILT-IN"
             else -> "NOT SET"
         }
-        val ownerLock = if (BuildConfig.OWNER_EMAIL_HASH.isNotBlank()) "LOCKED TO OWNER GMAIL" else "UNLOCKED"
+        val acctTier = if (SmartCommIdentity.isPrivilegedOrExcludedAccount(activity)) "PRIVILEGED (EXCLUDED FROM UPLOAD)" else "STANDARD"
 
         val body = if (report.isClean) {
             "Status: CLEAN ✓\n\n" +
                 "• Version: v${ForceUpdater.CURRENT_VERSION}\n" +
                 "• Cert Pin: ${report.certFingerprintShort}\n" +
-                "• Owner Admin Guard: $ownerLock\n" +
+                "• Account Tier: $acctTier\n" +
                 "• Root / Debugger / Hook Scan: None detected\n" +
-                "• Caller ID API: $apiState\n" +
+                "• Caller ID Directory: $apiState\n" +
                 "• Media Data Relay: $mediaState"
         } else {
             "Status: WARNING\n\n" +

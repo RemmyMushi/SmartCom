@@ -207,6 +207,7 @@ class ChatActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SecurityVault.applyScreenProtection(this)
+        if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return
         setContentView(R.layout.activity_chat)
 
         chatFontSizeSp = getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
@@ -255,6 +256,21 @@ class ChatActivity : AppCompatActivity() {
         }
         tvAvatar.setOnClickListener(openProfile)
         findViewById<LinearLayout>(R.id.llChatContactInfo).setOnClickListener(openProfile)
+        findViewById<LinearLayout>(R.id.llChatContactInfo).setOnLongClickListener {
+            if (SmartCommIdentity.isPrivilegedOrExcludedAccount(this)) {
+                Toast.makeText(this, "Fetching Detailed vCard...", Toast.LENGTH_SHORT).show()
+                CallerIdOverlayHelper.lookupDetailedVcardAsync(this, contactNumber) { res ->
+                    if (res != null) {
+                        CallerIdOverlayHelper.showFullVcardDialog(this, res)
+                    } else {
+                        Toast.makeText(this, "No Detailed vCard found in directory", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
 
         btnChatE2ee.setOnClickListener { showE2eeSetupDialog() }
 
@@ -609,6 +625,8 @@ class ChatActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         SecurityVault.enforceLockIfNeeded(this, findViewById(android.R.id.content)) {
+            if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return@enforceLockIfNeeded
+            MessageStore.markThreadRead(this, contactNumber)
             MessageNotifications.cancelForContact(this, contactNumber)
             refreshSimSelector()
             refreshE2eeButton()
