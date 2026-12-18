@@ -116,7 +116,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         if (!SecurityVault.isSessionLocked(this)) {
-            if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return@enforceLockIfNeeded
+            if (TamperDefenseGuard.enforceOrShowLockScreen(this)) return@registerForActivityResult
             ContactAndCallStore.invalidateCallLogCache()
             ContactAndCallStore.invalidateContactsCache()
             ContactAndCallStore.syncSystemSmsIfNeeded(this)
