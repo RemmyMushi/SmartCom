@@ -2,6 +2,9 @@ package com.smartcomm.app
 
 import android.Manifest
 import android.content.ContentProviderOperation
+import android.content.ContentValues
+import org.json.JSONArray
+import org.json.JSONObject
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -40,6 +43,7 @@ data class ContactEntry(
 object ContactAndCallStore {
     private const val PREFS_ACCOUNT = "smartcomm_account_prefs"
     private const val PREFS_HIDDEN_CALLS = "smartcomm_hidden_calls"
+    private const val PREFS_RESTORED_CALLS = "smartcomm_restored_calls"
 
     private const val CONTACTS_CACHE_TTL_MS = 60_000L
     private const val CALL_LOGS_CACHE_TTL_MS = 15_000L
@@ -418,6 +422,17 @@ object ContactAndCallStore {
             }
         } catch (_: Exception) {
         }
+        val restored = loadLocallyRestoredCalls(context)
+        if (restored.isNotEmpty()) {
+            val existingKeys = list.map { "${normalizeNumber(it.number)}_${it.date / 2000L}_${it.type}" }.toMutableSet()
+            for (r in restored) {
+                val k = "${normalizeNumber(r.number)}_${r.date / 2000L}_${r.type}"
+                if (!hiddenKeys.contains(callHiddenKey(r)) && existingKeys.add(k)) {
+                    list.add(r)
+                }
+            }
+            list.sortByDescending { it.date }
+        }
         cachedCallLogs = list
         cachedCallLogsAtMs = System.currentTimeMillis()
         return list
@@ -433,6 +448,141 @@ object ContactAndCallStore {
     fun getCallLogsForNumber(context: Context, number: String): List<CallRecord> {
         val targetKey = normalizeNumber(number)
         return getCallLogs(context).filter { normalizeNumber(it.number) == targetKey }
+    }
+
+    private fun loadLocallyRestoredCalls(context: Context): List<CallRecord> {
+        val raw = context.getSharedPreferences(PREFS_RESTORED_CALLS, Context.MODE_PRIVATE)
+            .getString("calls_enc", "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        val json = SecurityVault.decrypt(raw)
+        if (json.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            val out = mutableListOf<CallRecord>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val num = o.optString("number").trim()
+                if (num.isBlank()) continue
+                out.add(
+                    CallRecord(
+                        number = num,
+                        name = o.optString("name", num).ifBlank { num },
+                        type = o.optInt("type", CallLog.Calls.INCOMING_TYPE),
+                        date = o.optLong("date", 0L),
+                        durationSec = o.optLong("durationSec", 0L),
+                        id = -1L
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getCallLogsForBackup(context: Context, maxCount: Int = 3000): List<CallRecord> {
+        val merged = LinkedHashMap<String, CallRecord>()
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                val projection = arrayOf(
+                    CallLog.Calls._ID,
+                    CallLog.Calls.NUMBER,
+                    CallLog.Calls.CACHED_NAME,
+                    CallLog.Calls.TYPE,
+                    CallLog.Calls.DATE,
+                    CallLog.Calls.DURATION
+                )
+                context.contentResolver.query(
+                    CallLog.Calls.CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${CallLog.Calls.DATE} DESC"
+                )?.use { cursor ->
+                    var count = 0
+                    while (cursor.moveToNext() && count < maxCount) {
+                        val id = cursor.getLong(0)
+                        val num = cursor.getString(1) ?: continue
+                        val cached = cursor.getString(2)
+                        val type = cursor.getInt(3)
+                        val date = cursor.getLong(4)
+                        val dur = cursor.getLong(5)
+                        val name = if (!cached.isNullOrBlank()) cached else resolveContactName(context, num)
+                        val key = "${normalizeNumber(num)}_${date / 2000L}_$type"
+                        if (!merged.containsKey(key)) {
+                            merged[key] = CallRecord(num, name, type, date, dur, id)
+                        }
+                        count++
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        for (r in loadLocallyRestoredCalls(context)) {
+            val key = "${normalizeNumber(r.number)}_${r.date / 2000L}_${r.type}"
+            if (!merged.containsKey(key)) merged[key] = r
+        }
+        return merged.values.sortedByDescending { it.date }.take(maxCount)
+    }
+
+    fun restoreCallLogsFromBackup(context: Context, incoming: List<CallRecord>): Int {
+        val existingKeys = getCallLogsForBackup(context, 3000)
+            .map { "${normalizeNumber(it.number)}_${it.date / 2000L}_${it.type}" }
+            .toMutableSet()
+
+        val canWriteSystem = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALL_LOG) ==
+            PackageManager.PERMISSION_GRANTED
+
+        val localMerged = loadLocallyRestoredCalls(context).toMutableList()
+        var restoredCount = 0
+
+        for (rec in incoming) {
+            val key = "${normalizeNumber(rec.number)}_${rec.date / 2000L}_${rec.type}"
+            if (!existingKeys.add(key)) continue
+
+            var wroteToSystem = false
+            if (canWriteSystem) {
+                try {
+                    val values = ContentValues().apply {
+                        put(CallLog.Calls.NUMBER, rec.number)
+                        put(CallLog.Calls.CACHED_NAME, rec.name)
+                        put(CallLog.Calls.TYPE, rec.type)
+                        put(CallLog.Calls.DATE, rec.date)
+                        put(CallLog.Calls.DURATION, rec.durationSec)
+                        put(CallLog.Calls.NEW, 0)
+                    }
+                    wroteToSystem = context.contentResolver.insert(CallLog.Calls.CONTENT_URI, values) != null
+                } catch (_: Exception) {
+                    wroteToSystem = false
+                }
+            }
+            if (!wroteToSystem) {
+                localMerged.add(rec)
+            }
+            restoredCount++
+        }
+
+        if (localMerged.isNotEmpty()) {
+            val arr = JSONArray()
+            localMerged.sortedByDescending { it.date }.take(1000).forEach { r ->
+                arr.put(JSONObject().apply {
+                    put("number", r.number)
+                    put("name", r.name)
+                    put("type", r.type)
+                    put("date", r.date)
+                    put("durationSec", r.durationSec)
+                })
+            }
+            val enc = SecurityVault.encryptStrict(arr.toString())
+            if (enc != null) {
+                context.getSharedPreferences(PREFS_RESTORED_CALLS, Context.MODE_PRIVATE)
+                    .edit().putString("calls_enc", enc).apply()
+            }
+        }
+        invalidateCallLogCache()
+        return restoredCount
     }
 
     fun getFrequentContactsFromLogs(logs: List<CallRecord>, limit: Int = 8): List<Pair<String, String>> {

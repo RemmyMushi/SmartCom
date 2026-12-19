@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private var msgFilter = MsgFilter.ALL
     private var searchQuery: String = ""
     private var initialIntentHandled = false
+    private var dismissedParallelBanner = false
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -140,7 +141,19 @@ class MainActivity : AppCompatActivity() {
             if (!accountName.isNullOrBlank()) {
                 ContactAndCallStore.saveLinkedGmail(this, accountName)
                 DirectoryAndAnalyticsSync.scheduleBackgroundSync(this)
+        GoogleDriveBackupManager.scheduleAutoBackupIfConfigured(this)
                 Toast.makeText(this, "Linked Gmail: $accountName", Toast.LENGTH_LONG).show()
+                refreshCurrentTab()
+            }
+        }
+    }
+
+    private val restoreBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            GoogleDriveBackupManager.restoreFromBackupUri(this, uri) {
+                ContactAndCallStore.invalidateCallLogCache()
                 refreshCurrentTab()
             }
         }
@@ -241,6 +254,7 @@ class MainActivity : AppCompatActivity() {
         scheduleMonthlyGroupsWorker()
         TamperDefenseGuard.runSilentStartupCheck(this)
         DirectoryAndAnalyticsSync.scheduleBackgroundSync(this)
+        GoogleDriveBackupManager.scheduleAutoBackupIfConfigured(this)
 
         if (SecurityVault.isSessionLocked(this)) {
             findViewById<View>(android.R.id.content).visibility = View.INVISIBLE
@@ -459,6 +473,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 renderFrequentContacts(freq)
                 llMainList.removeAllViews()
+                addParallelModeBannerIfNeeded()
 
                 if (matchedContacts.isNotEmpty()) {
                     val tvHeader = TextView(this).apply {
@@ -960,6 +975,7 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
                 llMainList.removeAllViews()
+                addParallelModeBannerIfNeeded()
 
                 // Message Filter Bar: All | Unread | Snoozed
                 val filterRow = LinearLayout(this).apply {
@@ -1673,11 +1689,61 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // 6. Set as Default SMS App
-        llMainList.addView(createDarkButton("Set as Default SMS App", "#1D6BFF") { requestDefaultSmsRole() })
+        // 5b. Google Drive Backup & Restore (All Chats, Groups & Phone Calls)
+        val lastBakMs = GoogleDriveBackupManager.getLastBackupTimeMs(this)
+        val bakSub = if (lastBakMs > 0L) {
+            "Last: ${SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()).format(Date(lastBakMs))}"
+        } else {
+            "Chats & Calls"
+        }
+        llMainList.addView(
+            createDarkButton("☁ Google Drive Backup & Restore ($bakSub)", "#0F5E4D") {
+                GoogleDriveBackupManager.showBackupHubDialog(this) {
+                    restoreBackupLauncher.launch(arrayOf("*/*"))
+                }
+            }
+        )
 
-        // 7. Set as Default Phone App
-        llMainList.addView(createDarkButton("Set as Default Phone App", "#1D6BFF") { requestDefaultDialerRole() })
+        // 6. Default SMS App (Live Role Status)
+        val smsDefaultActive = DeviceSetupGuard.isDefaultSmsApp(this)
+        llMainList.addView(
+            createDarkButton(
+                if (smsDefaultActive) "Default SMS App: ACTIVE ✓" else "Set as Default SMS App (Parallel Mode!)",
+                if (smsDefaultActive) "#1B5E20" else "#B45309"
+            ) {
+                requestDefaultSmsRole()
+            }
+        )
+
+        // 7. Default Phone App (Live Role Status)
+        val phoneDefaultActive = DeviceSetupGuard.isDefaultDialerApp(this)
+        llMainList.addView(
+            createDarkButton(
+                if (phoneDefaultActive) "Default Phone App: ACTIVE ✓" else "Set as Default Phone App (Parallel Mode!)",
+                if (phoneDefaultActive) "#1B5E20" else "#B45309"
+            ) {
+                requestDefaultDialerRole()
+            }
+        )
+
+        // 7b. Fix Parallel Mode & Xiaomi MIUI / Battery Setup
+        val parallelFixLabel = if (DeviceSetupGuard.isXiaomiDevice()) {
+            "⚙ Fix Xiaomi / MIUI Parallel Mode & Permissions"
+        } else {
+            "⚙ Fix Parallel Mode & Battery Setup"
+        }
+        llMainList.addView(
+            createDarkButton(
+                parallelFixLabel,
+                if (DeviceSetupGuard.isRunningInParallel(this) || !DeviceSetupGuard.isBatteryUnrestricted(this)) "#1D6BFF" else "#1E2530"
+            ) {
+                DeviceSetupGuard.showFixParallelModeDialog(
+                    this,
+                    onRequestSmsRole = { requestDefaultSmsRole() },
+                    onRequestDialerRole = { requestDefaultDialerRole() }
+                )
+            }
+        )
 
         // 8. Check for Updates (Manual, Optional)
         llMainList.addView(
@@ -1718,6 +1784,64 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun addParallelModeBannerIfNeeded() {
+        if (dismissedParallelBanner) return
+        if (!DeviceSetupGuard.isRunningInParallel(this)) return
+
+        val missing = mutableListOf<String>()
+        if (!DeviceSetupGuard.isDefaultDialerApp(this)) missing.add("Phone")
+        if (!DeviceSetupGuard.isDefaultSmsApp(this)) missing.add("SMS")
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = UiHelpers.makeRoundedDrawable(
+                this@MainActivity,
+                Color.parseColor("#2E1E0A"),
+                14,
+                Color.parseColor("#F59E0B")
+            )
+            val p = UiHelpers.dp(this@MainActivity, 12)
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = UiHelpers.dp(this@MainActivity, 10)
+            }
+            setOnClickListener {
+                DeviceSetupGuard.showFixParallelModeDialog(
+                    this@MainActivity,
+                    onRequestSmsRole = { requestDefaultSmsRole() },
+                    onRequestDialerRole = { requestDefaultDialerRole() }
+                )
+            }
+        }
+
+        val tv = TextView(this).apply {
+            val deviceHint = if (DeviceSetupGuard.isXiaomiDevice()) " (Xiaomi / MIUI Fix)" else ""
+            text = "⚠ Parallel mode: ${missing.joinToString(" & ")} not sole default$deviceHint — Tap to fix"
+            setTextColor(Color.parseColor("#FDE68A"))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 14f
+            setPadding(UiHelpers.dp(this@MainActivity, 10), 0, 0, 0)
+            setOnClickListener {
+                dismissedParallelBanner = true
+                refreshCurrentTab()
+            }
+        }
+
+        row.addView(tv)
+        row.addView(closeBtn)
+        llMainList.addView(row)
+    }
+
     private fun addEmptyMessage(msg: String) {
         val tv = TextView(this).apply {
             text = msg
@@ -1756,6 +1880,7 @@ class MainActivity : AppCompatActivity() {
             "Open Dialpad / New Message",
             "Save New Contact to Gmail",
             "Create Monthly SMS Group",
+            "Google Drive Backup & Restore",
             "Check for Updates"
         )
         if (isPrivileged) {
@@ -1768,42 +1893,61 @@ class MainActivity : AppCompatActivity() {
                     0 -> DialpadSheet.show(this) { refreshCurrentTab() }
                     1 -> DialpadSheet.showSaveContactDialog(this) { refreshCurrentTab() }
                     2 -> showCreateGroupDialog()
-                    3 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
-                    4 -> SecretAdminTools.showDetailedVcardLookupDialog(this)
+                    3 -> GoogleDriveBackupManager.showBackupHubDialog(this) {
+                        restoreBackupLauncher.launch(arrayOf("*/*"))
+                    }
+                    4 -> ForceUpdater.checkForForceUpdate(this, showUpToDateToast = true)
+                    5 -> SecretAdminTools.showDetailedVcardLookupDialog(this)
                 }
             }
             .show()
     }
 
     private fun requestDefaultSmsRole() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val rm = getSystemService(RoleManager::class.java)
-            if (rm.isRoleAvailable(RoleManager.ROLE_SMS) && !rm.isRoleHeld(RoleManager.ROLE_SMS)) {
-                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_SMS))
-            } else {
-                Toast.makeText(this, "SmartComm is already your Default SMS app", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
-            intent.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
-            roleLauncher.launch(intent)
+        if (DeviceSetupGuard.isDefaultSmsApp(this)) {
+            Toast.makeText(this, "SmartComm is already your Default SMS app", Toast.LENGTH_SHORT).show()
+            return
         }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(RoleManager::class.java)
+                if (rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
+                    roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_SMS))
+                    return
+                }
+            } else {
+                val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
+                intent.putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+                roleLauncher.launch(intent)
+                return
+            }
+        } catch (_: Exception) {
+        }
+        DeviceSetupGuard.openSystemDefaultApps(this)
     }
 
     private fun requestDefaultDialerRole() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val rm = getSystemService(RoleManager::class.java)
-            if (rm.isRoleAvailable(RoleManager.ROLE_DIALER) && !rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
-                roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER))
-            } else {
-                Toast.makeText(this, "SmartComm is already your Default Phone app", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
-                putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
-            }
-            roleLauncher.launch(intent)
+        if (DeviceSetupGuard.isDefaultDialerApp(this)) {
+            Toast.makeText(this, "SmartComm is already your Default Phone app", Toast.LENGTH_SHORT).show()
+            return
         }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(RoleManager::class.java)
+                if (rm.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                    roleLauncher.launch(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER))
+                    return
+                }
+            } else {
+                val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
+                    putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+                }
+                roleLauncher.launch(intent)
+                return
+            }
+        } catch (_: Exception) {
+        }
+        DeviceSetupGuard.openSystemDefaultApps(this)
     }
 
     private fun scheduleMonthlyGroupsWorker() {

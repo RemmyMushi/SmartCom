@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.workDataOf
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -121,7 +122,7 @@ object MessageStore {
         list.removeAll { it.id == msg.id }
         list.add(0, msg)
         list.sortByDescending { it.timestamp }
-        saveAllMessages(context, list.take(400))
+        saveAllMessages(context, list.take(1500))
     }
 
     @Synchronized
@@ -813,6 +814,25 @@ object SmartRouter {
                 sentIntents,
                 deliveryIntents
             )
+            if (DeviceSetupGuard.isDefaultSmsApp(context)) {
+                val appCtx = context.applicationContext
+                Thread {
+                    try {
+                        val cv = ContentValues().apply {
+                            put(Telephony.Sms.ADDRESS, recipient)
+                            put(Telephony.Sms.BODY, bodyToSend)
+                            put(Telephony.Sms.DATE, timestamp)
+                            put(Telephony.Sms.READ, 1)
+                            put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_SENT)
+                            if (effectiveSubId > 0) {
+                                put(Telephony.Sms.SUBSCRIPTION_ID, effectiveSubId)
+                            }
+                        }
+                        appCtx.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, cv)
+                    } catch (_: Exception) {
+                    }
+                }.start()
+            }
         } catch (_: Exception) {
             MessageStore.updateMessageStatus(context, msgId, MessageStatus.QUEUED_RETRY)
             scheduleRetryInFiveMinutes(context)
@@ -909,7 +929,7 @@ class GroupSchedulerWorker(appContext: Context, params: WorkerParameters) :
 }
 
 object ForceUpdater {
-    const val CURRENT_VERSION = "2.5.4"
+    const val CURRENT_VERSION = "2.5.5"
     private const val RELEASES_API = "https://api.github.com/repos/RemmyMushi/SmartCom/releases/latest"
 
     // Manual, optional update check — only runs when the user taps "Check for Updates"

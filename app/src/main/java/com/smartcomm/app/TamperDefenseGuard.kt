@@ -262,6 +262,8 @@ object TamperDefenseGuard {
             "smartcomm_caller_id_prefs",
             "smartcomm_thread_meta",
             "smartcomm_dir_sync",
+            "smartcomm_drive_backup_prefs",
+            "smartcomm_restored_calls",
             "smartcomm_hidden_calls",
             "smartcomm_deleted_threads",
             "smartcomm_deleted_single_msgs",
